@@ -1,6 +1,11 @@
-// Register slices on the 40G bridge's DMA masters (eth_clk, 312.5 MHz), one chain per memory
+`ifdef VERILATOR
+  `ifndef OTPU_VIVADO_MODELS
+    `define OTPU_PORTABLE_SIM
+  `endif
+`endif
+// Register slices on the 40G bridge's DMA masters (eth_clk, 125 MHz), one chain per memory
 // channel between otpu_eth_bridge (x_* master) and otpu_bcu_sys (otpu_mem_ch's xclk side).
-// Each stage is verilog-axi axi_register with skid buffers on all five channels, so every
+// Each stage is a Vivado AXI Register Slice with fully registered buffers on all five channels, so every
 // signal of the interface, valid, data and ready, leaves a flip-flop: the bridge no longer sits
 // combinationally on the otpu_mem_ch ports, which at S = 2 are spread along HBM (channels 0, 1 at
 // AXI ports 00..03, 2, 3 at 16..19). Latency +STAGES cycles each way; the protocol is AXI4's.
@@ -93,44 +98,105 @@ module vcu128_xreg #(
         assign rlast[STAGES]  = m_rlast[j];
 
         for (genvar k = 0; k < STAGES; k++) begin : g_st
+`ifdef OTPU_PORTABLE_SIM
             axi_register #(
                 .DATA_WIDTH (128), .ADDR_WIDTH (31), .STRB_WIDTH (16), .ID_WIDTH (1),
                 .AW_REG_TYPE (2), .W_REG_TYPE (2), .B_REG_TYPE (2), .AR_REG_TYPE (2),
                 .R_REG_TYPE (2)
             ) u_reg (
                 .clk (clk), .rst (rst),
-                .s_axi_awid (1'b0), .s_axi_awaddr (awaddr[k]), .s_axi_awlen (awlen[k]),
-                .s_axi_awsize (3'd4), .s_axi_awburst (2'b01), .s_axi_awlock (1'b0),
-                .s_axi_awcache (4'd0), .s_axi_awprot (3'd0), .s_axi_awqos (4'd0),
-                .s_axi_awregion (4'd0), .s_axi_awuser (1'b0),
-                .s_axi_awvalid (awvalid[k]), .s_axi_awready (awready[k]),
-                .s_axi_wdata (wdata[k]), .s_axi_wstrb (wstrb[k]), .s_axi_wlast (wlast[k]),
-                .s_axi_wuser (1'b0), .s_axi_wvalid (wvalid[k]), .s_axi_wready (wready[k]),
-                .s_axi_bid (), .s_axi_bresp (bresp[k]), .s_axi_buser (),
-                .s_axi_bvalid (bvalid[k]), .s_axi_bready (bready[k]),
-                .s_axi_arid (1'b0), .s_axi_araddr (araddr[k]), .s_axi_arlen (arlen[k]),
-                .s_axi_arsize (3'd4), .s_axi_arburst (2'b01), .s_axi_arlock (1'b0),
-                .s_axi_arcache (4'd0), .s_axi_arprot (3'd0), .s_axi_arqos (4'd0),
-                .s_axi_arregion (4'd0), .s_axi_aruser (1'b0),
-                .s_axi_arvalid (arvalid[k]), .s_axi_arready (arready[k]),
-                .s_axi_rid (), .s_axi_rdata (rdata[k]), .s_axi_rresp (rresp[k]),
-                .s_axi_rlast (rlast[k]), .s_axi_ruser (),
-                .s_axi_rvalid (rvalid[k]), .s_axi_rready (rready[k]),
-                .m_axi_awid (), .m_axi_awaddr (awaddr[k+1]), .m_axi_awlen (awlen[k+1]),
-                .m_axi_awsize (), .m_axi_awburst (), .m_axi_awlock (), .m_axi_awcache (),
-                .m_axi_awprot (), .m_axi_awqos (), .m_axi_awregion (), .m_axi_awuser (),
-                .m_axi_awvalid (awvalid[k+1]), .m_axi_awready (awready[k+1]),
-                .m_axi_wdata (wdata[k+1]), .m_axi_wstrb (wstrb[k+1]), .m_axi_wlast (wlast[k+1]),
-                .m_axi_wuser (), .m_axi_wvalid (wvalid[k+1]), .m_axi_wready (wready[k+1]),
-                .m_axi_bid (1'b0), .m_axi_bresp (bresp[k+1]), .m_axi_buser (1'b0),
-                .m_axi_bvalid (bvalid[k+1]), .m_axi_bready (bready[k+1]),
-                .m_axi_arid (), .m_axi_araddr (araddr[k+1]), .m_axi_arlen (arlen[k+1]),
-                .m_axi_arsize (), .m_axi_arburst (), .m_axi_arlock (), .m_axi_arcache (),
-                .m_axi_arprot (), .m_axi_arqos (), .m_axi_arregion (), .m_axi_aruser (),
-                .m_axi_arvalid (arvalid[k+1]), .m_axi_arready (arready[k+1]),
-                .m_axi_rid (1'b0), .m_axi_rdata (rdata[k+1]), .m_axi_rresp (rresp[k+1]),
-                .m_axi_rlast (rlast[k+1]), .m_axi_ruser (1'b0),
-                .m_axi_rvalid (rvalid[k+1]), .m_axi_rready (rready[k+1])
+                .s_axi_awid (1'b0),
+                .s_axi_awuser (1'b0),
+                .s_axi_wuser (1'b0),
+                .s_axi_bid (),
+                .s_axi_buser (),
+                .s_axi_arid (1'b0),
+                .s_axi_aruser (1'b0),
+                .s_axi_rid (),
+                .s_axi_ruser (),
+                .m_axi_awid (),
+                .m_axi_awuser (),
+                .m_axi_wuser (),
+                .m_axi_bid (1'b0),
+                .m_axi_buser (1'b0),
+                .m_axi_arid (),
+                .m_axi_aruser (),
+                .m_axi_rid (1'b0),
+                .m_axi_ruser (1'b0),
+`else
+            vcu128_dma_slice u_reg (
+                .aclk(clk), .aresetn(!rst),
+`endif
+                .s_axi_awaddr (awaddr[k]),
+                .s_axi_awlen (awlen[k]),
+                .s_axi_awsize (3'd4),
+                .s_axi_awburst (2'b01),
+                .s_axi_awlock (1'b0),
+                .s_axi_awcache (4'd0),
+                .s_axi_awprot (3'd0),
+                .s_axi_awqos (4'd0),
+                .s_axi_awregion (4'd0),
+                .s_axi_awvalid (awvalid[k]),
+                .s_axi_awready (awready[k]),
+                .s_axi_wdata (wdata[k]),
+                .s_axi_wstrb (wstrb[k]),
+                .s_axi_wlast (wlast[k]),
+                .s_axi_wvalid (wvalid[k]),
+                .s_axi_wready (wready[k]),
+                .s_axi_bresp (bresp[k]),
+                .s_axi_bvalid (bvalid[k]),
+                .s_axi_bready (bready[k]),
+                .s_axi_araddr (araddr[k]),
+                .s_axi_arlen (arlen[k]),
+                .s_axi_arsize (3'd4),
+                .s_axi_arburst (2'b01),
+                .s_axi_arlock (1'b0),
+                .s_axi_arcache (4'd0),
+                .s_axi_arprot (3'd0),
+                .s_axi_arqos (4'd0),
+                .s_axi_arregion (4'd0),
+                .s_axi_arvalid (arvalid[k]),
+                .s_axi_arready (arready[k]),
+                .s_axi_rdata (rdata[k]),
+                .s_axi_rresp (rresp[k]),
+                .s_axi_rlast (rlast[k]),
+                .s_axi_rvalid (rvalid[k]),
+                .s_axi_rready (rready[k]),
+                .m_axi_awaddr (awaddr[k+1]),
+                .m_axi_awlen (awlen[k+1]),
+                .m_axi_awsize (),
+                .m_axi_awburst (),
+                .m_axi_awlock (),
+                .m_axi_awcache (),
+                .m_axi_awprot (),
+                .m_axi_awqos (),
+                .m_axi_awregion (),
+                .m_axi_awvalid (awvalid[k+1]),
+                .m_axi_awready (awready[k+1]),
+                .m_axi_wdata (wdata[k+1]),
+                .m_axi_wstrb (wstrb[k+1]),
+                .m_axi_wlast (wlast[k+1]),
+                .m_axi_wvalid (wvalid[k+1]),
+                .m_axi_wready (wready[k+1]),
+                .m_axi_bresp (bresp[k+1]),
+                .m_axi_bvalid (bvalid[k+1]),
+                .m_axi_bready (bready[k+1]),
+                .m_axi_araddr (araddr[k+1]),
+                .m_axi_arlen (arlen[k+1]),
+                .m_axi_arsize (),
+                .m_axi_arburst (),
+                .m_axi_arlock (),
+                .m_axi_arcache (),
+                .m_axi_arprot (),
+                .m_axi_arqos (),
+                .m_axi_arregion (),
+                .m_axi_arvalid (arvalid[k+1]),
+                .m_axi_arready (arready[k+1]),
+                .m_axi_rdata (rdata[k+1]),
+                .m_axi_rresp (rresp[k+1]),
+                .m_axi_rlast (rlast[k+1]),
+                .m_axi_rvalid (rvalid[k+1]),
+                .m_axi_rready (rready[k+1])
             );
         end
     end

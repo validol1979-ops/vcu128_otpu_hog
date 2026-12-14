@@ -1,0 +1,190 @@
+diff --git a/rtl/mxu/otpu_mxu.sv b/rtl/mxu/otpu_mxu.sv
+index 7145bd3a..762e51ad 100644
+--- a/rtl/mxu/otpu_mxu.sv
++++ b/rtl/mxu/otpu_mxu.sv
+@@ -135,13 +135,16 @@ module otpu_mxu
+   // P4: FP4 PAIR M1 with N >= 4 as four slots of q = ceil(N/4) rows, slot e from row e * q: slots
+   // 0 and 1 have q rows, 2 and 3 q or fewer (possibly none). Internally M = 4 and ors = q, so the
+   // drain writes slot e's row n at out + n + e * q: the MM's own row e * q + n.
+-  wire use_p4 = P4 && use_p2 && cmd.flags[5:4] == 2 && cmd.flags[6] && cmd.w4[15:0] >= 4;
++  // INT8 M1 (P2's other format) runs as four slots too, one a column, without packing: columns
++  // 1 / 3 take slots 2 / 3 on the high select (D = their weight), all four ACT row 0
++  wire use_p4 = P4 && use_p2 && ((cmd.flags[5:4] == 2 && cmd.flags[6]) || cmd.flags[5:4] == 0) &&
++                cmd.w4[15:0] >= 4;
+   wire [15:0] p4_q  = (cmd.w4[15:0] + 16'd3) >> 2;
+   wire [15:0] p4_n2 = (cmd.w4[15:0] <= 16'(2 * p4_q)) ? 16'd0 :
+                       (cmd.w4[15:0] - 16'(2 * p4_q) < p4_q) ? cmd.w4[15:0] - 16'(2 * p4_q) : p4_q;
+   wire [15:0] p4_n3 = (cmd.w4[15:0] <= 16'(3 * p4_q)) ? 16'd0 : cmd.w4[15:0] - 16'(3 * p4_q);
+   cmd_t icmd;
+-  logic p2_mode, p4_mode;
++  logic p2_mode, p4_mode, p4i8;            // p4i8: P4 of an INT8 command (no packing)
+   logic [15:0] p2_lo, p2_pi, p2_di, p4_c2, p4_c3;
+   // the accelerator's own stream (P2: the shorter slot 0) present in this step; P4: always
+   wire p2_present = !p2_mode || p4_mode || p2_pi < p2_lo;
+@@ -203,11 +206,11 @@ module otpu_mxu
+   // Drain barrier: with P2 enabled there is one accepted MM at a time. A new
+   // start cannot change the roots/late PE selects while an old command drains.
+   always_ff @(posedge clk)
+-    if (rst) begin p2_mode <= 0; p2_lo <= 0; p2_pi <= 0; p2_di <= 0; p4_mode <= 0; p4_c2 <= 0; p4_c3 <= 0; end
++    if (rst) begin p2_mode <= 0; p2_lo <= 0; p2_pi <= 0; p2_di <= 0; p4_mode <= 0; p4i8 <= 0; p4_c2 <= 0; p4_c3 <= 0; end
+     else begin
+       if (start) begin
+         p2_mode <= use_p2; p2_lo <= cmd.w4[15:0] >> 1; p2_pi <= 0; p2_di <= 0;
+-        p4_mode <= use_p4; p4_c2 <= p4_n2; p4_c3 <= p4_n3;
++        p4_mode <= use_p4; p4i8 <= use_p4 && cmd.flags[5:4] == 0; p4_c2 <= p4_n2; p4_c3 <= p4_n3;
+       end
+       if (pop && last_k) p2_pi <= p2_pi + 1'b1;
+       if (d_pop) p2_di <= p2_di + 1'b1;
+@@ -360,7 +363,7 @@ module otpu_mxu
+     for (int j = 0; j < MCOLS; j++)
+       cmd_e.cm[j] = (g > 1) || 32'(j) < (cmd_pair ? 32'd2 : 32'd1) * 32'(icmd.w6[23:16]);
+     if (use_p2) begin
+-      cmd_e.hi = cmd_pair ? MCOLS'(4'b1010) : '0;
++      cmd_e.hi = (cmd_pair || use_p4) ? MCOLS'(4'b1010) : '0;
+       cmd_e.cm = cmd_pair ? MCOLS'(4'b0011) : MCOLS'(4'b0001);
+     end
+   end
+@@ -665,12 +668,12 @@ module otpu_mxu
+   // S0's ACT RAM block and scale records are the ACT RAM's registered read
+   for (genvar j = 0; j < MCOLS; j++) begin : g_p2_act
+     localparam int R = j % 2;
+-    assign a0[j*D*8 +: D*8] = (P2 && p2_mode) ? act_data[R*D*8 +: D*8] : act_data[j*D*8 +: D*8];
++    assign a0[j*D*8 +: D*8] = (P2 && p2_mode) ? act_data[((P4 && p4i8) ? 0 : R)*D*8 +: D*8] : act_data[j*D*8 +: D*8];
+   end
+   wire [MCOLS*64-1:0] as0;
+   for (genvar j = 0; j < MCOLS; j++) begin : g_p2_as
+     localparam int R = j % 2;
+-    assign as0[j*64 +: 64] = (P2 && p2_mode) ? act_scale[R*64 +: 64] : act_scale[j*64 +: 64];
++    assign as0[j*64 +: 64] = (P2 && p2_mode) ? act_scale[((P4 && p4i8) ? 0 : R)*64 +: 64] : act_scale[j*64 +: 64];
+   end
+   logic cu0, pr0, rs0;
+   logic [1:0] wf0;
+@@ -811,6 +814,12 @@ module otpu_mxu
+           m = hi1[j] ? p2_dhi1.m[g] : p2_dlo1.m[g];
+         end
+         v = hi1[j] ? vhi1 : vlo1;
++        // INT8 P4: columns 1 / 3 are slots 2 / 3 (their own scales, present or not)
++        if (P4 && p4i8 && j % 2 == 1) begin
++          s = (j == 1) ? f3_dlo1.s[g] : f4_dlo1.s[g];
++          m = (j == 1) ? f3_dlo1.m[g] : f4_dlo1.m[g];
++          v = vlo1 && ((j == 1) ? p4v1[0] : p4v1[1]);
++        end
+         sh = s - 11'(da1[j][g / 2]);
+         bm2[j][g] <= (v && !sh[10]) ? 17'(17'(m) << sh[4:0]) : 17'd0;
+       end
+@@ -826,7 +835,7 @@ module otpu_mxu
+           logic        v;
+           s = (j < 2) ? (hi1[j] ? f3_dhi1.s[g] : f3_dlo1.s[g]) : (hi1[j] ? f4_dhi1.s[g] : f4_dlo1.s[g]);
+           m = (j < 2) ? (hi1[j] ? f3_dhi1.m[g] : f3_dlo1.m[g]) : (hi1[j] ? f4_dhi1.m[g] : f4_dlo1.m[g]);
+-          v = (hi1[j] ? vhi1 : vlo1) && ((j < 2) ? p4v1[0] : p4v1[1]);
++          v = (hi1[j] ? vhi1 : vlo1) && ((j < 2) ? p4v1[0] : p4v1[1]) && !p4i8;
+           sh = s - 11'(da1[j][g / 2]);
+           bm2b[j][g] <= (v && !sh[10]) ? 17'(17'(m) << sh[4:0]) : 17'd0;
+         end
+@@ -939,7 +948,7 @@ module otpu_mxu
+           .whi((P2 && p2_mode && j == 2) ? p2_root[i][15:8] : wc[JW][i][15:8]),
+           .wlo2((j == 2) ? f4_root[i][7:0] : wc2[JW][i][7:0]),
+           .whi2((j == 2) ? f4_root[i][15:8] : wc2[JW][i][15:8]),
+-          .sel(c_hi[j]), .pk(p4_mode),
++          .sel(c_hi[j]), .pk(p4_mode && !p4i8), .d2(p4i8),
+           .pcin((i % CLS == 0) ? 48'd0 : pc[j][(i % CLS == 0) ? i : i - 1]), .pcout(pc[j][i]),
+           .p(preg[j][i]), .pw(pw48[j][i]));
+ `ifndef SYNTHESIS
+@@ -986,7 +995,7 @@ module otpu_mxu
+     // P4: the chain end's low field sext(P[17:0]), else its 24-bit sum
+     always_comb
+       for (int g = 0; g < 8; g++) begin
+-        ca[g] = (P4 && p4_mode) ? 24'($signed(pw48[j][g * CPG * CLS + CLS - 1][17:0])) :
++        ca[g] = (P4 && p4_mode && !p4i8) ? 24'($signed(pw48[j][g * CPG * CLS + CLS - 1][17:0])) :
+                                   preg[j][g * CPG * CLS + CLS - 1];
+         cd[g] = (CPG == 2) ? preg[j][(g * CPG + 1) * CLS + CLS - 1] : 24'd0;
+       end
+@@ -1051,12 +1060,20 @@ module otpu_mxu
+       rowi[1] <= acc_al[2] + (tl_pr ? acc_al[3] : 48'd0);
+       rsa[1] <= tl_sa[2];
+     end
+-    if (P4 && p4_mode) begin
++    if (P4 && p4_mode && !p4i8) begin
+       rowi[2] <= acc2_al[0] + acc2_al[1];
+       rowi[3] <= acc2_al[2] + acc2_al[3];
+       rsa[2] <= tl_sa[0];
+       rsa[3] <= tl_sa[2];
+     end
++    if (P4 && p4_mode && p4i8) begin           // INT8: a slot a column, no pairs
++      rowi[0] <= acc_al[0];
++      rowi[1] <= acc_al[2];
++      rowi[2] <= acc_al[1];
++      rowi[3] <= acc_al[3];
++      rsa[2] <= tl_sa[1];
++      rsa[3] <= tl_sa[3];
++    end
+   end
+ 
+   // ================================================================== result FIFO
+diff --git a/rtl/tech/generic/otpu_tech_dsp.sv b/rtl/tech/generic/otpu_tech_dsp.sv
+index b58a20a6..ca10f559 100644
+--- a/rtl/tech/generic/otpu_tech_dsp.sv
++++ b/rtl/tech/generic/otpu_tech_dsp.sv
+@@ -106,23 +106,25 @@ module otpu_pe4 #(parameter bit FIRST = 1'b0, parameter bit LAST = 1'b0, paramet
+   input  logic [7:0]         whi2,
+   input  logic               sel,
+   input  logic               pk,                // packed (from the next cycle on, as sel)
++  input  logic               d2,                // (pk 0) the select's high weight is wlo2 (INT8 P4)
+   input  logic [47:0]        pcin,
+   output logic [47:0]        pcout,
+   output logic signed [23:0] p,
+   output logic signed [47:0] pw
+ );
+   logic [7:0] br, wlr, whr, wl2r, wh2r;
+-  logic       selr, pkr;
++  logic       selr, pkr, d2r;
+   logic signed [47:0] m, pq;
+   wire  [7:0] wl = WREG ? wlr : wlo, wh = WREG ? whr : whi;
+   wire  [7:0] wl2 = WREG ? wl2r : wlo2, wh2 = WREG ? wh2r : whi2;
+-  wire  signed [47:0] w1 = 48'($signed(selr ? wh : wl));
++  wire  signed [47:0] w1 = 48'($signed(selr ? (d2r ? wl2 : wh) : wl));
+   wire  signed [47:0] w2 = 48'($signed(selr ? wh2 : wl2));
+   wire  signed [47:0] pn = (FIRST ? 48'sd0 : $signed(pcin)) + m;
+   always_ff @(posedge clk) if (en) begin
+     br <= act;
+     selr <= sel;
+     pkr <= pk;
++    d2r <= d2;
+     wlr <= wlo; whr <= whi; wl2r <= wlo2; wh2r <= whi2;
+     m <= 48'($signed(br)) * (pkr ? w1 + (w2 <<< 18) : w1);
+   end
+diff --git a/rtl/tech/xilinxus/otpu_tech_dsp.sv b/rtl/tech/xilinxus/otpu_tech_dsp.sv
+index ca9219d8..10c69b9f 100644
+--- a/rtl/tech/xilinxus/otpu_tech_dsp.sv
++++ b/rtl/tech/xilinxus/otpu_tech_dsp.sv
+@@ -149,6 +149,7 @@ module otpu_pe4 #(parameter bit FIRST = 1'b0, parameter bit LAST = 1'b0, paramet
+   input  logic [7:0]         whi2,
+   input  logic               sel,
+   input  logic               pk,
++  input  logic               d2,                // (pk 0) D = wlo2 instead of whi (INT8 P4)
+   input  logic [47:0]        pcin,
+   output logic [47:0]        pcout,
+   output logic signed [23:0] p,
+@@ -157,7 +158,8 @@ module otpu_pe4 #(parameter bit FIRST = 1'b0, parameter bit LAST = 1'b0, paramet
+   logic [47:0] pf;
+   wire  [7:0]  wa = (pk && sel) ? whi : wlo;
+   wire  [7:0]  w2 = sel ? whi2 : wlo2;
+-  wire  [26:0] dd = pk ? {w2[7], w2, 18'd0} : {{19{whi[7]}}, whi};
++  wire  [7:0]  wd = d2 ? wlo2 : whi;
++  wire  [26:0] dd = pk ? {w2[7], w2, 18'd0} : {{19{wd[7]}}, wd};
+   wire  [4:0]  im = pk ? 5'b00100 : {2'b00, sel, sel, 1'b0};
+   DSP48E2 #(
+     .A_INPUT("DIRECT"), .B_INPUT("DIRECT"), .AMULTSEL("AD"), .BMULTSEL("B"),
+diff --git a/tests/test_mxu_p4.py b/tests/test_mxu_p4.py
+index 8fccb2c3..6a9e36ea 100644
+--- a/tests/test_mxu_p4.py
++++ b/tests/test_mxu_p4.py
+@@ -128,7 +128,7 @@ def exercise(exe, tmp_path, *, n=17, kb=3, fmt="fp4", m=1, k0=0,
+         wf = (c.flags >> I.WF_SHIFT) & 3
+         adv = kb if wf == I.W8 else (kb+1)//2
+         accelerated=((c.w[5]>>16)&255)==1 and not c.flags&I.F_RMAX and not(c.flags&I.F_RSC and not c.flags&I.F_UNIT) and (wf==I.W8 or (wf==I.W4F and c.flags&I.F_PAIR)) and n>=2
+-        packed=bool(p4 and accelerated and wf==I.W4F and n>=4)
++        packed=bool(p4 and accelerated and n>=4)
+         assert line['mode'] == accelerated and line['p4'] == packed
+         q=(n+3)//4
+         n2=max(0,min(q,n-2*q)); n3=max(0,n-3*q)

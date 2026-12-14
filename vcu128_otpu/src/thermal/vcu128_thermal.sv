@@ -61,18 +61,27 @@ module vcu128_thermal #(
     localparam logic [7:0] VERSION = 8'd1;
 
     // ------------------------------------------------------------------ SYSMON into clk
-    (* ASYNC_REG = "TRUE" *) logic tog_s1, tog_s2;
     logic tog_s3;
+`ifdef OTPU_XILINX_XPM
+    wire tog_s2;
+    wire [NSLR-1:0] ot_s2;
+    xpm_cdc_array_single #(.WIDTH(NSLR+1), .DEST_SYNC_FF(2), .SRC_INPUT_REG(0), .INIT_SYNC_FF(0)) u_thermal_status (
+        .src_clk(1'b0), .src_in({sm_tog,sm_ot}), .dest_clk(clk), .dest_out({tog_s2,ot_s2}));
+`else
+    (* ASYNC_REG = "TRUE" *) logic tog_s1, tog_s2;
     (* ASYNC_REG = "TRUE" *) logic [NSLR-1:0] ot_s1, ot_s2;
+    always_ff @(posedge clk) begin
+        tog_s1 <= sm_tog;
+        tog_s2 <= tog_s1;
+        ot_s1 <= sm_ot;
+        ot_s2 <= ot_s1;
+    end
+`endif
     logic [NSLR-1:0][3:0][15:0] cap_snap;
     logic [NSLR-1:0]            cap_valid, cap_err;
     logic                       fresh;
     always_ff @(posedge clk) begin
-        tog_s1 <= sm_tog;
-        tog_s2 <= tog_s1;
         tog_s3 <= tog_s2;
-        ot_s1  <= sm_ot;
-        ot_s2  <= ot_s1;
         fresh  <= 1'b0;
         if (rst) begin
             cap_valid <= '0;

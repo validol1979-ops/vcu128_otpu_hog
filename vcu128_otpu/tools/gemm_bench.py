@@ -1,4 +1,4 @@
-"""GEMM on the openTPU matrix unit of the VCU128 over 40G: cycles, GOPS, check.
+"""GEMM on the openTPU matrix unit of the VCU128 over 1G: cycles, GOPS, check.
 
 out[M, N] = A[M, K] @ W[N, K]^T with upstream's ol.dot (block-scaled int8 operands, fp32
 accumulation; A quantized on the fly, W streamed from HBM). With S slices W is sharded by rows
@@ -8,6 +8,9 @@ upstream's compiler for the board's configuration (device_config of its CFG regi
 run on the board (BoardBackend over EthTransport), and its output compared with the ISA
 simulator (bit-exact expected) and with float64 numpy (relative error of the quantization).
 GOPS = 2 M N K / (cycles / f_core); the cycles are the board's own counter of the run.
+The reported weight GB/s is an EFFECTIVE rate: one unique INT8 weight matrix divided by
+the complete load/quantize/MM/GATHER/store run time, not measured physical HBM bandwidth.
+For independent full/local-MM/GATHER/copy kernels and ISA/board-RTL runs, use phase_bench.py.
 
     PYTHONPATH=<upstream>:vcu128_otpu/tools python vcu128_otpu/tools/gemm_bench.py \\
         [--host 192.168.41.2] [--k 2048] [--n 2048] [--m 1,4,8,16]
@@ -58,7 +61,7 @@ def bench(host, cfg, khz, M, N, K, reps, rng):
     cyc = min(cycles)
     secs = cyc / (khz * 1e3)
     gops = 2 * M * N * K / secs / 1e9
-    wbytes = N * K                    # int8 weights streamed once per row group
+    wbytes = N * K                    # unique INT8 payload; excludes scales and repeated passes
     return dict(M=M, N=N, K=K, cycles=cyc, us=secs * 1e6, gops=gops,
                 wgbs=wbytes / secs / 1e9, exact=exact, rel=rel, runs=cycles)
 
@@ -86,7 +89,7 @@ def main():
         r = bench(a.host, cfg, khz, M, a.n, a.k, a.reps, rng)
         print(f"M={r['M']:3d} N={r['N']} K={r['K']}: {r['cycles']:9d} cycles {r['us']:9.1f} us  "
               f"{r['gops']:6.1f} GOPS ({100 * r['gops'] / (2 * peak_mac * khz / 1e6):4.1f}% of peak)  "
-              f"weights {r['wgbs']:5.2f} GB/s  card==ISA {r['exact']}  rel.err {r['rel']:.4f}  "
+              f"effective weights {r['wgbs']:5.2f} GB/s  card==ISA {r['exact']}  rel.err {r['rel']:.4f}  "
               f"runs {r['runs']}  [{time.time() - t:.0f} s]", flush=True)
 
 

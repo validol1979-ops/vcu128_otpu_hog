@@ -1,3 +1,8 @@
+`ifdef VERILATOR
+  `ifndef OTPU_VIVADO_MODELS
+    `define OTPU_PORTABLE_SIM
+  `endif
+`endif
 // Мост «40G UDP ↔ AXI4 + AXI-Lite»: замена XDMA upstream openTPU (BCU1525) на 40G
 // Ethernet VCU128. Протокол — doc/eth40_protocol.md. Всё в домене eth_clk
 // (tx_clk_out l_ethernet, 156,25 МГц), синхронный сброс активной 1.
@@ -193,19 +198,11 @@ module otpu_eth_bridge
     logic [255:0] dq_tdata;
     logic [31:0]  dq_tkeep;
     logic         dq_tvalid, dq_tlast, dq_tready;
-    axis_fifo #(.DEPTH(TXDB), .DATA_WIDTH(256), .KEEP_ENABLE(1), .KEEP_WIDTH(32),
-        .LAST_ENABLE(1), .ID_ENABLE(0), .DEST_ENABLE(0), .USER_ENABLE(0),
-        .FRAME_FIFO(1)) u_txd (
+    vcu128_axis_packet_fifo #(.CAPACITY_BYTES(TXDB), .MAX_FRAME_BYTES(MAXW + 64)) u_txd (
         .clk, .rst,
         .s_axis_tdata(d_tdata), .s_axis_tkeep(d_tkeep), .s_axis_tvalid(d_tvalid),
-        .s_axis_tready(d_tready), .s_axis_tlast(d_tlast), .s_axis_tid(8'b0),
-        .s_axis_tdest(8'b0), .s_axis_tuser(1'b0),
-        .m_axis_tdata(dq_tdata), .m_axis_tkeep(dq_tkeep), .m_axis_tvalid(dq_tvalid),
-        .m_axis_tready(dq_tready), .m_axis_tlast(dq_tlast), .m_axis_tid(), .m_axis_tdest(),
-        .m_axis_tuser(),
-        .pause_req(1'b0), .pause_ack(),
-        .status_depth(), .status_depth_commit(), .status_overflow(), .status_bad_frame(),
-        .status_good_frame());
+        .s_axis_tready(d_tready), .s_axis_tlast(d_tlast), .m_axis_tdata(dq_tdata), .m_axis_tkeep(dq_tkeep), .m_axis_tvalid(dq_tvalid),
+        .m_axis_tready(dq_tready), .m_axis_tlast(dq_tlast));
 
     // ---------------------------------------------------------------- регистры
     logic        rp_valid, rp_ready, rp_done, ev_gerr;
@@ -242,19 +239,11 @@ module otpu_eth_bridge
         .m_tdata(c_tdata), .m_tkeep(c_tkeep), .m_tvalid(c_tvalid), .m_tlast(c_tlast),
         .m_tready(c_tready));
 
-    axis_fifo #(.DEPTH(TXCB), .DATA_WIDTH(256), .KEEP_ENABLE(1), .KEEP_WIDTH(32),
-        .LAST_ENABLE(1), .ID_ENABLE(0), .DEST_ENABLE(0), .USER_ENABLE(0),
-        .FRAME_FIFO(1)) u_txc (
+    vcu128_axis_packet_fifo #(.CAPACITY_BYTES(TXCB), .MAX_FRAME_BYTES(4 * REGMAX + 64)) u_txc (
         .clk, .rst,
         .s_axis_tdata(c_tdata), .s_axis_tkeep(c_tkeep), .s_axis_tvalid(c_tvalid),
-        .s_axis_tready(c_tready), .s_axis_tlast(c_tlast), .s_axis_tid(8'b0),
-        .s_axis_tdest(8'b0), .s_axis_tuser(1'b0),
-        .m_axis_tdata(cq_tdata), .m_axis_tkeep(cq_tkeep), .m_axis_tvalid(cq_tvalid),
-        .m_axis_tready(cq_tready), .m_axis_tlast(cq_tlast), .m_axis_tid(), .m_axis_tdest(),
-        .m_axis_tuser(),
-        .pause_req(1'b0), .pause_ack(),
-        .status_depth(), .status_depth_commit(), .status_overflow(), .status_bad_frame(),
-        .status_good_frame());
+        .s_axis_tready(c_tready), .s_axis_tlast(c_tlast), .m_axis_tdata(cq_tdata), .m_axis_tkeep(cq_tkeep), .m_axis_tvalid(cq_tvalid),
+        .m_axis_tready(cq_tready), .m_axis_tlast(cq_tlast));
 
     // ---------------------------------------------------------------- передача
     logic ev_arp_tx, ev_tx;
@@ -279,4 +268,59 @@ module otpu_eth_bridge
         status <= {16'(rx_depth >> 5), 12'b0, rx_kvalid, rx_busy, rd_busy, wr_busy};
     end
 
+endmodule
+
+// Transmit frames are generated locally. When the largest possible frame fits,
+// a standard FWFT FIFO stores AXI4-Stream beats. The frame count permits the
+// arbiter to start a frame only after its accepted TLAST, including at full.
+// Smaller parameterized test FIFOs retain the oversize-frame rollback contract.
+module vcu128_axis_packet_fifo #(parameter int CAPACITY_BYTES=32768, MAX_FRAME_BYTES=8256) (
+  input wire clk, rst,
+  input wire [255:0] s_axis_tdata,
+  input wire [31:0] s_axis_tkeep,
+  input wire s_axis_tvalid, s_axis_tlast,
+  output wire s_axis_tready,
+  output wire [255:0] m_axis_tdata,
+  output wire [31:0] m_axis_tkeep,
+  output wire m_axis_tvalid, m_axis_tlast,
+  input wire m_axis_tready
+);
+  localparam int WORDS = CAPACITY_BYTES/32;
+`ifdef OTPU_PORTABLE_SIM
+  localparam bit USE_XPM = 0;
+`else
+  localparam bit USE_XPM = WORDS >= 16 && WORDS <= 4194304 && (1 << $clog2(WORDS)) == WORDS
+                           && CAPACITY_BYTES % 32 == 0 && CAPACITY_BYTES >= MAX_FRAME_BYTES;
+`endif
+  if (USE_XPM) begin : g_xpm
+    wire full, empty, wr_busy, rd_busy;
+    logic [$clog2(WORDS+3)-1:0] frames;
+    assign s_axis_tready = !rst && !wr_busy && !full;
+    assign m_axis_tvalid = !rst && !rd_busy && !empty && frames != 0;
+    wire push = s_axis_tvalid && s_axis_tready;
+    wire pop = m_axis_tvalid && m_axis_tready;
+    always_ff @(posedge clk) begin
+      if (rst) frames <= '0;
+      else case ({push && s_axis_tlast, pop && m_axis_tlast})
+        2'b10: frames <= frames + 1'b1;
+        2'b01: frames <= frames - 1'b1;
+        default: ;
+      endcase
+    end
+    xpm_fifo_sync #(.FIFO_MEMORY_TYPE("block"), .FIFO_WRITE_DEPTH(WORDS),
+      .WRITE_DATA_WIDTH(289), .READ_DATA_WIDTH(289), .READ_MODE("fwft"), .FIFO_READ_LATENCY(0),
+      .USE_ADV_FEATURES("0000"), .FULL_RESET_VALUE(1)) u_fifo (
+      .wr_clk(clk), .rst(rst), .wr_en(push), .din({s_axis_tlast,s_axis_tkeep,s_axis_tdata}),
+      .rd_en(pop), .dout({m_axis_tlast,m_axis_tkeep,m_axis_tdata}),
+      .full(full), .empty(empty), .wr_rst_busy(wr_busy), .rd_rst_busy(rd_busy),
+      .sleep(1'b0), .injectsbiterr(1'b0), .injectdbiterr(1'b0));
+  end else begin : g_drop_oversize
+    axis_fifo #(.DEPTH(CAPACITY_BYTES), .DATA_WIDTH(256), .KEEP_ENABLE(1), .KEEP_WIDTH(32),
+      .LAST_ENABLE(1), .ID_ENABLE(0), .DEST_ENABLE(0), .USER_ENABLE(0), .FRAME_FIFO(1)) u_fifo (
+      .clk, .rst, .s_axis_tdata, .s_axis_tkeep, .s_axis_tlast, .s_axis_tready, .s_axis_tvalid,
+      .m_axis_tdata, .m_axis_tkeep, .m_axis_tlast, .m_axis_tready, .m_axis_tvalid,
+      .s_axis_tid('0), .s_axis_tdest('0), .s_axis_tuser('0), .m_axis_tid(), .m_axis_tdest(),
+      .m_axis_tuser(), .pause_req(1'b0), .pause_ack(), .status_depth(), .status_depth_commit(),
+      .status_overflow(), .status_bad_frame(), .status_good_frame());
+  end
 endmodule

@@ -84,7 +84,7 @@ module otpu_actram #(
   (* shreg_extract = "no" *) logic                  w_dup_i, swe_i, w_dup_h, swe_h;
   (* shreg_extract = "no" *) logic [BW-1:0]         s_blk_i, s_blk_h;
   (* shreg_extract = "no" *) logic [63:0]           s_data_i, s_data_h;
-  always_ff @(posedge clk) begin
+  always @(posedge clk) begin
     we_i <= we;
     w_row_i <= w_row;
     w_idx_i <= w_idx[DW+BW-1:0];
@@ -126,7 +126,7 @@ module otpu_actram #(
       wg_n[j] = sgrp(j, w_row_h, w_off_h);
       sg_n[j] = sgrp(j, s_row_h, w_off_h);
     end
-  always_ff @(posedge clk) begin
+  always @(posedge clk) begin
     wbe <= '0;
     wd <= '0;
     for (int l = 0; l < LANES; l++) begin
@@ -155,7 +155,7 @@ module otpu_actram #(
       (* keep *) logic          wsel;
       (* keep *) logic [GW-1:0] wg;
       logic [PB*8-1:0] rd;
-      always_ff @(posedge clk) begin
+      always @(posedge clk) begin
         wb <= w_idx_h[DW +: BW];
         wsel <= wsel_n[j];
         wg <= wg_n[j];

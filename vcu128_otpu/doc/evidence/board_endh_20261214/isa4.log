@@ -1,0 +1,10 @@
+loading Qwen3.5-4B onto openTPU (isa) ...
+weights: fp4, head int8
+config: S=4 D=128 MCOLS=4 LANES=8 ACT_BLOCKS=128 ACT_ROWS=4 PAIR+DSTEP+STREAM, DRAM 2048 MiB, hash f83fc219
+loaded in 99.6 s (the image built and cached in 96.4 s)
+История Парижа — это увлекательная цепь событий, превратившая город из небольшого галльского поселения в столицу Франции и мировую столицу культуры. Вот краткий обзор ключевых этапов:
+
+### 1. Древность и галлы
+История начинается с **III века до н. э.**, когда римский полководец **Жулиус Цезарь** основал здесь военный лагерь. В 52 году до н. э. он перенес столицу своего империи из Галлема (современный Лил
+[TTFT 190.05s; prefill 21 tokens, 0.11 tok/s; decode 128 tokens, 0.07 tok/s; context 148/2048, stopped at max_new]
+(stopped at max_new=128 tokens · /continue or raise --max-new)

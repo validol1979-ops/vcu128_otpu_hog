@@ -1,4 +1,4 @@
-"""EthTransport: связь ПК с openTPU на VCU128 по 40G Ethernet (UDP), замена XdmaTransport.
+"""EthTransport: связь ПК с openTPU на VCU128 по 1G Ethernet (UDP), замена XdmaTransport.
 
 Протокол — vcu128_otpu/doc/eth40_protocol.md, сторона платы — src/eth40/otpu_eth_bridge.sv.
 Интерфейс тот же, что у upstream opentpu.host.board.XdmaTransport, поэтому
@@ -20,10 +20,10 @@ poll (опрос выполняет плата: (reg & mask) == val), close; а�
 
 Скорость: окна записи и чтения выполняет помощник на C (otpu_eth_fast.c, sendmmsg /
 recvmmsg, собирается gcc при первом использовании в ~/.cache/otpu_eth, root не нужен);
-без gcc — тот же алгоритм на Python (медленнее, порядка сотен МБ/с).
+без gcc — тот же алгоритм на Python.
 Буферы сокетов ограничены net.core.rmem_max/wmem_max (по умолчанию 208 КиБ): окно чтения
 по умолчанию выбирается по фактическому буферу приёма (2 запроса при 208 КиБ, до 8 при
-`net.core.rmem_max=67108864` — `tools/host/install.sh`, root, однократно).
+`net.core.rmem_max=67108864`).
 """
 from __future__ import annotations
 
@@ -52,10 +52,14 @@ HDR = struct.Struct("<IIBBIII")  # MAGIC, SEQ, OP, CH/STATUS, OFFSET, LEN, AUX: 
 OPREC = struct.Struct("<IIII")   # операция регистров: код|адрес, данные/маска, значение, таймаут
 PHDR = HDR.size
 BEAT = 64
-MAXW = 8192                     # байт данных в кадре (MTU 9000)
+MAXW = 8192                     # байт данных в кадре: предел платы (протокол)
+# 1G (vcu128_otpu_1g_hog): MTU 1500 без jumbo — 14 + 20 + 8 + 22 = 64 байта заголовков, данных
+# не больше 1436 → кратно 64: 1408. Пачка регистров — 16 байт на операцию в том же кадре.
+FRAME = 1408                    # байт данных в кадре по умолчанию (MTU 1500)
 READ_WINDOW_MAX = 8             # запросов чтения в полёте (очередь дескрипторов платы — 8)
-REGMAX = 256                    # операций в пачке
-ETH_CLK_HZ = 312_500_000        # такты таймаута опроса: eth_clk = tx_clk_out l_ethernet, 312,5 МГц (clocks.rpt)
+REGMAX = 256                    # операций в пачке: предел платы
+REG_BATCH = FRAME // 16         # операций в одной пачке ПК (88: кадр без IP-фрагментации)
+ETH_CLK_HZ = 125_000_000        # такты таймаута опроса: eth_clk 1G-сборки — 125 МГц (u_mmcm_eth)
 PORT = 0x4F54                   # 20308
 BOARD_IP = "192.168.41.2"
 CH_BYTES = 1 << 31
@@ -98,7 +102,7 @@ def op_poll(addr: int, mask: int, val: int, cycles: int) -> bytes:
 
 
 # ------------------------------------------------------------------------------ цель VCU128
-TARGET_TOML = Path(__file__).resolve().parents[1] / "target" / "vcu128.toml"
+TARGET_TOML = Path(__file__).resolve().parents[1] / "target" / "vcu128_s4.toml"
 PLATFORM_ID = 3
 
 
@@ -173,7 +177,7 @@ def _buf_addr(a: np.ndarray) -> int:
 
 # ------------------------------------------------------------------------------ транспорт
 class EthTransport:
-    """Плата по 40G Ethernet. host — IP платы (eth40_regs IP, по умолчанию 192.168.41.2),
+    """Плата по 1G Ethernet. host — IP платы (eth40_regs IP, по умолчанию 192.168.41.2),
     port — порт UDP платы. Два подключённых сокета: память и регистры (у каждого свой
     поток SEQ и своя блокировка), так что опрос регистра из одного потока не ждёт
     передачи памяти из другого, как у XDMA (BAR0 и DMA независимы).
@@ -191,7 +195,7 @@ class EthTransport:
     poll_exact = True           # опрос — чтения подряд на плате
 
     def __init__(self, host: str = BOARD_IP, port: int = PORT, *, window: int = 12,
-                 read_req: int = 96 << 10, read_window: int | None = None, frame: int = MAXW,
+                 read_req: int = 96 << 10, read_window: int | None = None, frame: int = FRAME,
                  rto: float = 0.02, reg_rto: float = 0.05, retries: int = 50,
                  poll_slice: float = 0.01, bufsize: int = 64 << 20, fast: bool | None = None,
                  devname: str | None = None, lock: bool = False):
@@ -489,11 +493,11 @@ class EthTransport:
 
     # ---------------------------------------------------------------- регистры
     def reg_batch(self, ops: list[bytes], timeout: float | None = None) -> tuple[int, int, list]:
-        """Одна пачка операций (op_write / op_read / op_poll, не больше REGMAX): (STATUS,
+        """Одна пачка операций (op_write / op_read / op_poll, не больше REG_BATCH): (STATUS,
         операций выполнено, результаты чтений). Повтор по таймауту — с тем же SEQ: плата
         отвечает сохранённым ответом, не выполняя пачку снова."""
-        if not 0 < len(ops) <= REGMAX:
-            raise ValueError(f"{len(ops)} register operations (1..{REGMAX})")
+        if not 0 < len(ops) <= REG_BATCH:
+            raise ValueError(f"{len(ops)} register operations (1..{REG_BATCH})")
         rto = self.reg_rto if timeout is None else timeout
         s = self.rsock
         with self._rlock:
@@ -525,8 +529,8 @@ class EthTransport:
 
     def _regs(self, ops: list[bytes]) -> list[int]:
         out = []
-        for i in range(0, len(ops), REGMAX):
-            st, done, vals = self.reg_batch(ops[i:i + REGMAX])
+        for i in range(0, len(ops), REG_BATCH):
+            st, done, vals = self.reg_batch(ops[i:i + REG_BATCH])
             if st != ST_OK:
                 raise EthError(f"register operation {i + done}: {STATUS_NAMES.get(st, st)}")
             out += vals

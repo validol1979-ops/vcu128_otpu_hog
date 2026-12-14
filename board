@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+root=$PWD
+tools=$root/vcu128_otpu/tools
+export PYTHONPATH="$root/.local/opentpu:$tools"
+export OTPU_TARGET="$root/vcu128_otpu/target/vcu128_s4.toml"
+export PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2
+py=$root/.local/venv/bin/python
+usage() {
+    echo 'Usage: ./board {test|info|temp|gemm|setup|download MODEL|chat MODEL|ask MODEL|isa MODEL}'
+    echo 'MODEL: 2b, 4b, 9b, gemma. Optional: MODEL_DIR, CAP, MAXNEW, PROMPT, REUSE=0.'
+}
+cmd=${1:-help}
+case $cmd in
+    help|-h|--help) usage; exit ;;
+    setup) shift; exec env/setup_external.sh "$@" ;;
+    test|info|temp|gemm|chat|ask|isa|download) ;;
+    *) usage >&2; exit 2 ;;
+esac
+[[ -x $py && -d .local/opentpu/opentpu ]] || { echo 'Run ./board setup first.' >&2; exit 2; }
+case $cmd in
+    test) exec "$py" -m pytest -q -rs -p no:cacheprovider "$tools"/test_{otpu_eth,qwen_reuse}.py ;;
+    info) exec "$py" "$tools/board_info.py" ;;
+    temp) exec "$py" "$tools/otpu_temp.py" ;;
+    gemm) "$py" "$tools/board_info.py"; exec "$py" -u "$tools/gemm_bench.py" --m 1,4,8,16 --k 2048 --n 2048 --reps 3 ;;
+esac
+[[ $# == 2 ]] || { usage >&2; exit 2; }
+fmt=fp4
+max=16
+q='What is the capital of France?'
+case $2 in
+    2b) id=Qwen/Qwen3.5-2B; rev=15852e8c16360a2fea060d615a32b45270f8a8fc ;;
+    4b) id=Qwen/Qwen3.5-4B; rev=851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a
+        max=128; q='Расскажи кратко историю Парижа.' ;;
+    9b) id=Qwen/Qwen3.5-9B; rev=c202236235762e1c871ad0ccb60c8ee5ba337b9a ;;
+    gemma) id=google/gemma-4-E4B-it; rev=ee0ef6023621cff504d758262d4e04895a5af4a2; fmt=int8 ;;
+    *) usage >&2; exit 2 ;;
+esac
+model=$root/models/${id#*/}
+if [[ $cmd == download ]]; then
+    exec .local/venv/bin/hf download "$id" --revision "$rev" --local-dir "$model"
+fi
+model=${MODEL_DIR:-$model}
+[[ -f "$model/config.json" && -f "$model/tokenizer.json" ]] && compgen -G "$model/*.safetensors" >/dev/null ||
+    { echo "Missing model in $model. Run ./board download $2" >&2; exit 2; }
+backend=board
+[[ $cmd != isa ]] || backend=isa
+[[ $backend != board ]] || "$py" "$tools/board_info.py"
+runner=$tools/otpu_chat_eth.py
+if [[ $cmd == chat ]]; then
+    max=256
+    args=(--plain)
+    if [[ $2 != gemma && ${REUSE:-1} == 1 ]]; then runner=$tools/chat_terminal.py; fi
+else
+    args=(--prompt "${PROMPT:-$q}")
+fi
+exec "$py" -u "$runner" --backend "$backend" --model "$model" --wformat "$fmt" \
+    --head-format int8 --greedy --cap "${CAP:-2048}" --max-new "${MAXNEW:-$max}" "${args[@]}"

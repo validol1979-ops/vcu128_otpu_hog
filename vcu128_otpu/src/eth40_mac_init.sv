@@ -5,7 +5,7 @@
 // insertion the far-end NIC counts every jumbo frame as bad FCS. Here, without a
 // processor, this module does it: while busy it owns the IP's s_axi (AXI4-Lite,
 // s_axi_aclk = clk) and writes INIT_N (address, data) pairs; afterwards s_axi is
-// passed through to the system bus (m_* from vcu128_axil_xbar) so the statistics stay
+// passed through to the system bus (upstream AXI-Lite master) so the statistics stay
 // readable from JTAG and the PC. A bus transaction arriving while busy waits.
 // start: one-cycle pulse (sys_reset of l_ethernet released, synchronized to clk).
 

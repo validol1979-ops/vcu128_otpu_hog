@@ -87,3 +87,53 @@ module otpu_mxce #(parameter int CPG = 1) (
     acc <= (fr ? 48'd0 : acc) + p7;
   end
 endmodule
+
+
+// otpu_pe with packed FP4 (otpu_mxu P4): as otpu_pe while pk = 0. With pk = 1 the position
+// multiplies the activation by two weights at once, the low field's (wlo / whi by sel, the
+// column's block) and the high field's (wlo2 / whi2) shifted by 2^18:
+//   P = PCIN + act * (w + w2 * 2^18)
+// exact in 48 bits (|w|, |w2| <= 12 for E2M1 x 2, a chain of 16: each field's sum |.| < 2^15). The
+// low field of a chain end is sext(P[17:0]), the high field P[47:18] + P[17] (otpu_mxu). pk and
+// sel are per command (P4's drain barrier): constant while a block flows. pw: the 48-bit sum.
+module otpu_pe4 #(parameter bit FIRST = 1'b0, parameter bit LAST = 1'b0, parameter bit WREG = 1'b0) (
+  input  logic               clk,
+  input  logic               en,
+  input  logic [7:0]         act,
+  input  logic [7:0]         wlo,
+  input  logic [7:0]         whi,
+  input  logic [7:0]         wlo2,              // packed: the high field's weights
+  input  logic [7:0]         whi2,
+  input  logic               sel,
+  input  logic               pk,                // packed (from the next cycle on, as sel)
+  input  logic               d2,                // (pk 0) the select's high weight is wlo2 (INT8 P4)
+  input  logic [47:0]        pcin,
+  output logic [47:0]        pcout,
+  output logic signed [23:0] p,
+  output logic signed [47:0] pw
+);
+  logic [7:0] br, wlr, whr, wl2r, wh2r;
+  logic       selr, pkr, d2r;
+  logic signed [47:0] m, pq;
+  wire  [7:0] wl = WREG ? wlr : wlo, wh = WREG ? whr : whi;
+  wire  [7:0] wl2 = WREG ? wl2r : wlo2, wh2 = WREG ? wh2r : whi2;
+  wire  signed [47:0] w1 = 48'($signed(selr ? (d2r ? wl2 : wh) : wl));
+  wire  signed [47:0] w2 = 48'($signed(selr ? wh2 : wl2));
+  wire  signed [47:0] pn = (FIRST ? 48'sd0 : $signed(pcin)) + m;
+  always_ff @(posedge clk) if (en) begin
+    br <= act;
+    selr <= sel;
+    pkr <= pk;
+    d2r <= d2;
+    wlr <= wlo; whr <= whi; wl2r <= wlo2; wh2r <= whi2;
+    m <= 48'($signed(br)) * (pkr ? w1 + (w2 <<< 18) : w1);
+  end
+  if (LAST) begin : g_comb
+    assign pq = pn;
+  end else begin : g_preg
+    always_ff @(posedge clk) if (en) pq <= pn;
+  end
+  assign p  = pq[23:0];
+  assign pw = pq;
+  assign pcout = LAST ? 48'd0 : pq;
+endmodule

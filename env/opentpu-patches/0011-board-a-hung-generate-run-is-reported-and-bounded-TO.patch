@@ -1,15 +1,3 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: validol1979-ops <225744605+validol1979-ops@users.noreply.github.com>
-Date: Fri, 23 Oct 2026 15:06:18 +0300
-Subject: [PATCH 11/12] board: a hung generate run is reported and bounded
- (TOKEN_TIMEOUT 60 s, hang_report); serve: stack dump on SIGUSR1
-
-run_generate gave up after RUN_TIMEOUT (600 s) without a token, with nothing to say what the
-card was doing. Now TOKEN_TIMEOUT (60 s, OTPU_TOKEN_TIMEOUT) bounds it; before the stop the
-card's registers (STATUS, PROG_*, CYCLES, ICOUNT per slice, port counters, read twice, and the
-free-running counters' change) and the state block go to stderr (Board.hang_report); a run still
-going after the abort is reported. otpu-serve registers faulthandler on SIGUSR1.
-
 diff --git a/opentpu/host/board.py b/opentpu/host/board.py
 index 62ec96ce..d1c846d2 100644
 --- a/opentpu/host/board.py
@@ -189,3 +177,4 @@ index 0ee3002a..7c409fae 100644
      be.close()
  
  
+

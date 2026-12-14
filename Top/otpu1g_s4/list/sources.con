@@ -1,0 +1,10 @@
+vcu128_otpu/constr/vcu128_otpu.xdc
+vcu128_otpu/constr/vcu128_clocks.tcl nosynth
+vcu128_otpu/constr/otpu_mem_ch_p2.tcl nosynth scoped_to_ref=otpu_mem_ch_p2
+vcu128_otpu/constr/vcu128_cdc.tcl nosynth
+vcu128_otpu/constr/vcu128_thermal.tcl nosynth
+vcu128_otpu/constr/vcu128_floorplan.tcl nosynth
+vcu128_otpu/constr/tmem_uram.xdc noimpl
+vcu128_otpu/constr/otpu_hbm_port_fast.tcl nosynth scoped_to_ref=otpu_hbm_port
+vcu128_otpu/src/lib/verilog-axis/syn/vivado/axis_async_fifo.tcl nosynth
+vcu128_otpu/constr/vcu128_eth1g_status.tcl nosynth

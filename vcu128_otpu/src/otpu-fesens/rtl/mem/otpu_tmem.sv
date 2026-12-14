@@ -128,7 +128,7 @@ module otpu_tmem #(
   logic [NWP-1:0]                  wi_gnt;
   logic [NWP-1:0][LANES-1:0][31:0] wi_addr, wi_data;
   if (IQ) begin : g_iq
-    always_ff @(posedge clk) begin
+    always @(posedge clk) begin
       wi_en <= w_en;
       wi_gnt <= w_gnt;
       for (int p = 0; p < NWP; p++)
@@ -234,7 +234,7 @@ module otpu_tmem #(
   (* max_fanout = 16 *) logic [LANES-1:0][WPB-1:0][IW-1:0] pw_a;
   (* max_fanout = 16 *) logic [LANES-1:0][WPB-1:0][31:0]   pw_d;
   logic [LANES-1:0][WPB-1:0][31:0]                         pd;
-  always_ff @(posedge clk) begin
+  always @(posedge clk) begin
     pw_v <= bw_v;
     pw_a <= bw_a;
     pw_d <= bw_d;
@@ -820,7 +820,11 @@ module otpu_tmem #(
 `else
         assign wd = pw_d[b][0] ^ fault(p, b, pw_a[b][0]);
 `endif
-        otpu_ram_1r1w #(.W(32), .N(BD), .STYLE("block")) u_ram (
+        otpu_ram_1r1w #(
+`ifdef OTPU_XILINX_XPM
+          .INSPECT_STORAGE(1), // IMPL=1 dump reads the actual individual bank words.
+`endif
+          .W(32), .N(BD), .STYLE("block")) u_ram (
           .clk, .we(pw_v[b][0]), .wa(pw_a[b][0]), .wd, .re(b_en[b]), .ra(b_a[b]), .rd(q[b]));
       end else begin : g_inf
         always_ff @(posedge clk) begin

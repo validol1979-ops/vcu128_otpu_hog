@@ -131,3 +131,59 @@ module otpu_mxce #(parameter int CPG = 1) (
     .CARRYOUT(), .OVERFLOW(), .UNDERFLOW(), .PATTERNDETECT(), .PATTERNBDETECT(), .XOROUT());
   assign acc = pf[8];
 endmodule
+
+
+// otpu_pe with packed FP4 (otpu_mxu P4; rtl/tech/generic says what it computes). pk = 0: otpu_pe.
+// pk = 1: A = the column's low-field weight (wlo, or whi at sel), D = the high field's (wlo2 /
+// whi2 at sel) << 18, the pre-adder A + D (INMODE 00100), the multiplier (A + D) * B: two FP4
+// products a DSP, their chain sums in P's fields [17:0] and [47:18] (exact: < 2^45 a product,
+// < 2^47 a chain). The A / D selection is a fabric mux on the weights (pk, sel per command).
+// pw: P, all 48 bits (a chain end's two fields).
+module otpu_pe4 #(parameter bit FIRST = 1'b0, parameter bit LAST = 1'b0, parameter bit WREG = 1'b0) (
+  input  logic               clk,
+  input  logic               en,
+  input  logic [7:0]         act,
+  input  logic [7:0]         wlo,
+  input  logic [7:0]         whi,
+  input  logic [7:0]         wlo2,
+  input  logic [7:0]         whi2,
+  input  logic               sel,
+  input  logic               pk,
+  input  logic               d2,                // (pk 0) D = wlo2 instead of whi (INT8 P4)
+  input  logic [47:0]        pcin,
+  output logic [47:0]        pcout,
+  output logic signed [23:0] p,
+  output logic signed [47:0] pw
+);
+  logic [47:0] pf;
+  wire  [7:0]  wa = (pk && sel) ? whi : wlo;
+  wire  [7:0]  w2 = sel ? whi2 : wlo2;
+  wire  [7:0]  wd = d2 ? wlo2 : whi;
+  wire  [26:0] dd = pk ? {w2[7], w2, 18'd0} : {{19{wd[7]}}, wd};
+  wire  [4:0]  im = pk ? 5'b00100 : {2'b00, sel, sel, 1'b0};
+  DSP48E2 #(
+    .A_INPUT("DIRECT"), .B_INPUT("DIRECT"), .AMULTSEL("AD"), .BMULTSEL("B"),
+      .PREADDINSEL("A"), .USE_MULT("MULTIPLY"), .USE_WIDEXOR("FALSE"),
+    .USE_SIMD("ONE48"), .AREG(WREG ? 1 : 0), .ACASCREG(WREG ? 1 : 0), .BREG(1), .BCASCREG(1),
+    .CREG(0), .DREG(WREG ? 1 : 0),
+    .ADREG(0), .MREG(1), .PREG(LAST ? 0 : 1), .INMODEREG(1), .OPMODEREG(0), .ALUMODEREG(0),
+    .CARRYINREG(0), .CARRYINSELREG(0), .USE_PATTERN_DETECT("NO_PATDET"),
+    .AUTORESET_PATDET("NO_RESET"), .MASK(48'h3fffffffffff), .PATTERN(48'h0),
+    .SEL_MASK("MASK"), .SEL_PATTERN("PATTERN")
+  ) u_dsp (
+    .CLK(clk),
+    .A({{22{wa[7]}}, wa}), .B({{10{act[7]}}, act}), .C(48'd0), .D(dd),
+    .INMODE(im), .OPMODE(FIRST ? 9'b00_000_01_01 : 9'b00_001_01_01),
+    .ALUMODE(4'b0000), .CARRYIN(1'b0), .CARRYINSEL(3'b000),
+    .CEA1(1'b0), .CEA2(WREG ? en : 1'b0), .CEB1(en), .CEB2(en), .CEC(1'b0),
+    .CED(WREG ? en : 1'b0), .CEAD(1'b0),
+    .CEM(en), .CEP(LAST ? 1'b0 : en), .CEALUMODE(1'b0), .CECTRL(1'b0), .CECARRYIN(1'b0),
+    .CEINMODE(en),
+    .RSTA(1'b0), .RSTB(1'b0), .RSTC(1'b0), .RSTD(1'b0), .RSTM(1'b0), .RSTP(1'b0),
+    .RSTALLCARRYIN(1'b0), .RSTALUMODE(1'b0), .RSTCTRL(1'b0), .RSTINMODE(1'b0),
+    .ACIN(30'd0), .BCIN(18'd0), .PCIN(pcin), .CARRYCASCIN(1'b0), .MULTSIGNIN(1'b0),
+    .ACOUT(), .BCOUT(), .PCOUT(pcout), .P(pf), .CARRYCASCOUT(), .MULTSIGNOUT(), .CARRYOUT(),
+    .OVERFLOW(), .UNDERFLOW(), .PATTERNDETECT(), .PATTERNBDETECT(), .XOROUT());
+  assign p  = pf[23:0];
+  assign pw = pf;
+endmodule

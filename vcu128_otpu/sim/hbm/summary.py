@@ -1,10 +1,11 @@
 """Сводка итогов тестов из out/*.json (печать и out/summary.md)."""
 
 import json
+import os
 import sys
 from pathlib import Path
 
-OUT = Path(__file__).resolve().parent / "out"
+OUT = Path(os.environ.get("HBM_OUT_DIR", Path(__file__).resolve().parent / "out"))
 
 
 def main():

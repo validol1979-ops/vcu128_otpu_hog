@@ -1,0 +1,4 @@
+.......................
+loopback C helper: write 0.63 GB/s, read 0.88 GB/s, stats {'tx': 194161, 'resend': 0, 'stray': 0, 'rx': 190652, 'reg': 0, 'reg_resend': 0}
+....                                              [100%]
+27 passed in 4.27s

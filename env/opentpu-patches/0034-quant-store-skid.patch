@@ -1,0 +1,54 @@
+diff --git a/rtl/top/otpu_slice.sv b/rtl/top/otpu_slice.sv
+index 1523799..67ac042 100644
+--- a/rtl/top/otpu_slice.sv
++++ b/rtl/top/otpu_slice.sv
+@@ -910,29 +910,31 @@ module otpu_slice
+     cgl_q = ok[G_COLL];
+   end
+ 
+-  // ---- the SW port's output register (docs/asic.md "The ports"): the QST writes leave the slice
+-  // from flip-flops, not through the quantizer's scale-row words and the TMEM grant (on the card
+-  // the quantizer -> the DRAM adapter's gather registers: 5-14 levels, 4-7 ns of route; -0.260 ns
+-  // in an r2 candidate, -0.092 ns in an r2.1 one). The register takes a write when it is empty or
+-  // drains this cycle (sw_rdy_i, what the arbiters see: sw_rdy does not depend on sw_req), and a
+-  // write in it counts as one the DRAM has not taken (wr_idle_i), so a QST, a HALT CHAIN and a
+-  // WAITW timeout still end only once the DRAM has every write (and a write in port B's output
+-  // register, below, counts the same). sw_req is its valid bit: outside the slice, every write it
+-  // gave is taken once wr_idle && !sw_req && !(b_req && b_we) (otpu_board's STATUS WR_IDLE and
+-  // go_ok). Only the loader's reset clears it: a write the quantizer gave before a run's reset
+-  // (rst) still goes out, as one in the DRAM's queues does. The units and the arbiters read the
+-  // DRAM's sw_rdy and wr_idle only through it (tests/test_target.py)
++  // ---- the SW port's output register and spare entry (docs/asic.md "The ports"). The arbiter
++  // gets ready from the spare valid register, which keeps DRAM backpressure off the quantizer's
++  // enable. The spare entry stays behind the output word. sw_req covers all pending SW writes
++  // for the board's STATUS WR_IDLE and go_ok. A QST, HALT CHAIN or WAITW timeout also waits for
++  // port B's write register and DRAM idle. Accepted writes survive a run reset until the loader
++  // asserts sys_rst.
+   wire  sw_req_c = q_areq && q_awe;
+-  logic sw_v;
+-  assign sw_rdy_i  = !sw_v || sw_rdy;
++  logic sw_v, sw_spare_v;
++  logic [67:0] sw_spare;
++  assign sw_rdy_i  = !sw_spare_v;
+   assign wr_idle_i = wr_idle && !sw_v && !(b_req && b_we);
+   assign sw_req    = sw_v;
+   always_ff @(posedge clk) begin : sw_reg
+-    if (sys_rst) sw_v <= 1'b0;
+-    else if (sw_rdy_i) sw_v <= sw_req_c;
+-    if (sw_rdy_i && sw_req_c) begin
+-      sw_addr <= q_aaddr; sw_wdata <= q_awdata; sw_be <= q_abe;
++    if (sys_rst) begin
++      sw_v <= 1'b0;
++      sw_spare_v <= 1'b0;
++    end else if (!sw_v || sw_rdy) begin
++      sw_v <= sw_spare_v || sw_req_c;
++      sw_spare_v <= 1'b0;
++    end else if (sw_req_c) begin
++      sw_spare_v <= 1'b1;
+     end
++    if (!sw_v || sw_rdy)
++      {sw_addr, sw_wdata, sw_be} <= sw_spare_v ? sw_spare : {q_aaddr, q_awdata, q_abe};
++    if (!sw_spare_v) sw_spare <= {q_aaddr, q_awdata, q_abe};
+   end : sw_reg
+ `ifndef SYNTHESIS
+   // the arbiters withhold the quantizer's grant while the port cannot take its write

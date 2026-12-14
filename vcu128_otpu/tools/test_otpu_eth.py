@@ -5,8 +5,8 @@
 
 Запуск (нужен импорт upstream opentpu):
     cd vcu128_otpu/tools
-    PYTHONPATH=../../../external/rtl/opentpu-fesens/patched \\
-        ../../../external/rtl/opentpu-fesens/.venv/bin/python -m pytest -q test_otpu_eth.py
+    PYTHONPATH=../../../.local/opentpu \\
+        ../../../.local/venv/bin/python -m pytest -q test_otpu_eth.py
 """
 from __future__ import annotations
 
@@ -254,7 +254,8 @@ def test_board_on_eth_transport():
         b.load_program(1 << 16, w)
         t0 = time.monotonic()
         res = b.run(timeout=10)
-        assert res["instructions"] in (3, [3]) and time.monotonic() - t0 >= 0.02
+        assert res["instructions"] == [3] * ref["cfg"]["S"]
+        assert time.monotonic() - t0 >= 0.02
         snap = b.snapshot()
         assert snap is not None and snap["snaps"] >= 1
         b.close()
@@ -393,7 +394,7 @@ def test_thermal_over_eth(emu_clean, capsys):
 
 def test_board_info_temp_c(monkeypatch):
     """Board.info по коду SYSMONE4: с install_target (EthTransport ставит её сам) temp_c —
-    по формуле UltraScale+ для platform_id 3 (vcu128.toml), а не XADC 7-series."""
+    по формуле UltraScale+ для platform_id 3 (vcu128_s4.toml), а не XADC 7-series."""
     B = _upstream()
     from opentpu.host import regs as R
     from opentpu.host.fake import FakeTransport

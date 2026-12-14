@@ -101,3 +101,16 @@ _info
 **.qdb
 **.qpg
 **.qtl
+
+/.local/
+/build/
+/models/
+*.bit
+*.dcp
+*.ltx
+*.log
+*.jou
+__pycache__/
+.pytest_cache/
+/.Xil/
+

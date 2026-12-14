@@ -1,0 +1,1181 @@
+diff --git a/docs/s4_p2.md b/docs/s4_p2.md
+new file mode 100644
+index 00000000..df6a288f
+--- /dev/null
++++ b/docs/s4_p2.md
+@@ -0,0 +1,99 @@
++# Два потока весов на четырёх колонках MXU: контракт
++
++Эксперимент 03.11.2026, только RTL-симуляция. ISA, compiler, packing,
++D128, MCOLS4, квантование, integer48 и FP32-эпилог не меняются.
++`otpu_mxu.P2=0` и `otpu_slice.MXU_P2=0` — значения по умолчанию.
++Дополнительные A2/B2 порты слайса не подключены к native/board.
++
++## Выбор режима и адреса
++
++После разрешения register addressing (`cmd_t` от sequencer) при M1,
++N≥2, KB≥1, D128/MCOLS4 включается P2 для INT8 и FP4 PAIR.
++M≥2, N1, RMAX, не-UNIT RSC, FP4 без PAIR, INT4/NVFP4 используют
++исходную схему с одним потоком. N0/KB0 не являются допустимыми MM ISA.
++Это явный fallback; второй поток таких команд не читает память.
++
++Для P2 `lo=floor(N/2)`, первая пара `{0,1}` считает N-строки `[0,lo)`,
++вторая `{2,3}` — `[lo,N)`. Первая читает исходные w1/w2, вторая
++`w1+lo*w5`, `w2+lo*w7`. Адреса весов/scales — байты внутри команд;
++в A/B запросах адреса слов uint32. A возвращает выровненную линию 32 Б,
++B — D128 (128 Б). Страйды и k0 сохраняются. Порядок ответов независим
++между A/B и потоками, но внутри каждого порта обязан совпадать с запросами.
++Grant/ready не зависит от текущего req; req обозначает уже принятое чтение.
++
++UNIT не читает scales. ASCALE требует UNIT+ACC по прежней ISA;
++обе части используют один alpha по исходному w2 (TMEM, слова), без lo*srs.
++Alpha фиксируется до writeback; физическая пара не становится логической
++строкой M. RMAX выполняется полностью legacy с одной итоговой записью;
++параллельный merge RMAX этим прототипом не реализован.
++
++Обе пары синхронно начинают N-строку, когда все chunks и scales обеих
++частей готовы и зарезервирован общий result FIFO. Внутри строки общий K
++идёт без остановки. При нечётном N последняя строка первой части отсутствует:
++она не запрашивает и не pop-ит FIFO и не пишет TMEM. Вторая часть исполняется.
++N1 целиком legacy, поэтому пустая часть не превращается в MM N0.
++При нечётном KB прежний PAIR обнуляет вклад отсутствующего high-блока.
++
++## Физические колонки и эпилог
++
++FP4 суммирует только integer48 `0+1` и `2+3`; INT8 использует колонки0 и2.
++ACT0/1 и их Sa/da передаются обеим парам. ACT2/3 не читаются в P2.
++Quantizer и ACT RAM не меняются; ACT0 и ACT1 не обязаны содержать одинаковые
++байты, но их Sa должны удовлетворять исходному контракту PAIR.
++
++Вместо смены всех delay lines сохраняется глобальный column skew j:
++второй корень имеет дополнительный hop перед WREG колонки2. Weight,
++ACT, bm, first и deskew сохраняют одинаковое глобальное выравнивание.
++Массив остаётся ровно `MCOLS*D` PE, четыре column ends, два общих epilogue lanes.
++Новые матричные колонки или второй полный MXU не создаются.
++
++Внутренняя запись результата содержит два независимых Sw и два результата
++N. Для управления прежним drain используются два внутренних result slots
++(это не изменение архитектурного M). Их адреса — `out+n` и `out+lo+n`.
++Существующий bank-aware drain сериализует совпадения банков. Logical row
++для ASCALE всегда0. Общий RF пишет один bundle/такт; второй Sw проходит
++через FIFO и выбирается отдельно для каждого epilogue lane.
++
++У потоков отдельные issuers/FIFO/credits. Второй issuer запрашивает Sw отдельной
++линией в начале каждой строки; затем одну scale-линию на chunk. У первого
++сохранён прежний issuer с переиспользованием Sw из соседней линии. Это
++осознанная асимметрия прототипа, видимая в счётчиках и тактах.
++
++## Приём, release и завершение
++
++P2=1 консервативно разрешает одну принятую MM одновременно, в том числе
++для legacy. `start` запускает prefetch, `go` выпускает consumer. Новый start
++возможен после полного done: RF/epilogue/RMW пусты, обе части завершены.
++Чтения последующей команды не меняют mode ещё работающей команды.
++P2=0 сохраняет исходную двухкомандную очередь и прежнее перекрытие.
++Одиночные legacy MM сохраняют такты и при P2=1; стоимость очереди нескольких
++команд с P2=1 должна отдельно измеряться при интеграции полного kernel.
++
++Сброс очищает valid/указатели/credits, данные RAM не сбрасываются. Внешний
++владелец памяти при abort обязан дождаться старых ответов **обоих** потоков
++перед release следующей эпохи (rd_idle должен учитывать A2/B2). Произвольное
++доставление старых ответов после нового reset/release этим интерфейсом не
++разрешается. Board stop/thermal/HALT CHAIN с широким трактом — следующий этап.
++
++## Проверка
++
++`tests/test_mxu_p2.py` и `tests/rtl/tb_mxu_p2.sv`: одна и та же память/ACT
++и начальная TMEM для baseline/P2; золотой результат — текущий `Slice._mm`.
++ACT snapshot получен настоящим QACT ISA, интерфейс чтения ACT синхронный;
++сам quantizer RTL в новом TB не включён. Проверяется вся TMEM (65536 uint32),
++число writeback, отсутствие незавершённых чтений и один done на команду.
++Отдельный baseline из исходного RTL позволяет проверить такты выключенного P2.
++
++```bash
++OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONPATH=. P2_LARGE=1 \
++  <venv>/bin/python -m pytest -s -q --basetemp=build/p2_test tests/test_mxu_p2.py
++```
++
++P2_LARGE=1 добавляет N×K:4096²,12288×4096,4096×12288 для обоих форматов и M1/M2/M4;
++без него этот тест исполняет небольшой workload (не skip). P2_EVIDENCE
++задаёт каталог JSONL с тактами, per-stream A/B counts и контрольными суммами.
++Для одновременных pytest задавать разные явные --basetemp: в изолированных
++процессах PID-based каталоги могут совпадать. Сборка Verilator по умолчанию
++ограничена четырьмя процессами (P2_BUILD_JOBS может уменьшить число); pytest не использует xdist.
++Память даёт до128 Б/такт **каждому** потоку. Это компонентный замер MXU,
++не физическая HBM и не полный kernel/token benchmark.
+diff --git a/rtl/mxu/otpu_mxu.sv b/rtl/mxu/otpu_mxu.sv
+index 44befead..1ab943f8 100644
+--- a/rtl/mxu/otpu_mxu.sv
++++ b/rtl/mxu/otpu_mxu.sv
+@@ -54,6 +54,7 @@ module otpu_mxu
+   parameter int IMPL  = 2,       // the dot product: 2 systolic (the only one; CFG_UARCH reports it)
+   parameter int CL    = 16,      // products per cascade chain (at most D/8)
+   parameter int E     = 0,       // epilogue lanes (0: MCOLS / 2, at least 1; more than MCOLS: MCOLS)
++  parameter bit P2    = 1'b0, // experimental two-root M1 feed; ISA geometry stays MCOLS4
+   parameter int SID   = 0
+ ) (
+   input  logic                  clk,
+@@ -90,6 +91,15 @@ module otpu_mxu
+   input  logic                  b_gnt,
+   input  logic                  b_rvalid,
+   input  logic [D*8-1:0]        b_rdata,
++  // Second ordered feed, used only by P2. Same address units as A/B.
++  output logic a2_req,
++  output logic [31:0] a2_addr,
++  input logic a2_gnt, a2_rvalid,
++  input logic [255:0] a2_rdata,
++  output logic b2_req,
++  output logic [31:0] b2_addr,
++  input logic b2_gnt, b2_rvalid,
++  input logic [D*8-1:0] b2_rdata,
+   // TMEM (read port for ACC, write port)
+   output logic [LANES-1:0]        t_ren,
+   output logic [LANES-1:0][31:0]  t_raddr,
+@@ -99,6 +109,54 @@ module otpu_mxu
+   output logic [LANES-1:0][31:0]  t_wdata,
+   input  logic                    t_gnt
+ );
++  // Dispatcher runs after register address resolution in the slice. Unsupported flags
++  // retain the original engine. No instruction, layout, quantization or ISA hash changes.
++  // A P2 command is represented internally as two result slots per synchronized N step.
++  // Slot 0 is [0,floor(N/2)), slot 1 [floor(N/2),N). The shorter slot is masked
++  // on the final odd-N step; it issues/pops no fictitious weight or scale entry.
++  wire use_p2 = P2 && MCOLS == 4 && D == 128 && cmd.w6[23:16] == 1 &&
++                cmd.w4[15:0] >= 2 && cmd.w4[23:16] != 0 && !cmd.flags[2] &&
++                (!cmd.flags[7] || cmd.flags[0]) &&
++                (cmd.flags[5:4] == 0 || (cmd.flags[5:4] == 2 && cmd.flags[6]));
++  cmd_t icmd;
++  logic p2_mode;
++  logic [15:0] p2_lo, p2_pi, p2_di;
++  wire p2_present = !p2_mode || p2_pi < p2_lo;
++  always_comb begin
++    icmd = cmd;
++    if (use_p2) begin
++      icmd.w4[15:0] = cmd.w4[15:0] - (cmd.w4[15:0] >> 1);
++      icmd.w6[23:16] = 8'd2;
++      icmd.w6[15:0] = cmd.w4[15:0] >> 1;
++    end
++  end
++  initial if (P2 && (MCOLS != 4 || D != 128))
++    $fatal(1, "otpu_mxu: P2 requires D128/MCOLS4");
++  logic p2_ready;
++  logic [D*8-1:0] p2_w0;
++  logic [95:0] p2_sr0;
++  logic [63:0] p2_sr1;
++  if (P2) begin : g_p2_feed
++    otpu_mxu_p2_feed #(.D(D), .DEPTH(DEPTH)) feed (
++      .clk, .rst, .start(start && use_p2), .cmd,
++      .pop(pop && p2_mode), .ready(p2_ready), .w0(p2_w0), .sr0(p2_sr0), .sr1(p2_sr1),
++      .a_req(a2_req), .a_addr(a2_addr), .a_gnt(a2_gnt), .a_rvalid(a2_rvalid), .a_rdata(a2_rdata),
++      .b_req(b2_req), .b_addr(b2_addr), .b_gnt(b2_gnt), .b_rvalid(b2_rvalid), .b_rdata(b2_rdata));
++  end else begin : g_no_p2
++    assign a2_req = 0; assign b2_req = 0; assign a2_addr = 0; assign b2_addr = 0;
++    assign p2_ready = 1; assign p2_w0 = '0; assign p2_sr0 = '0; assign p2_sr1 = '0;
++  end
++  // Drain barrier: with P2 enabled there is one accepted MM at a time. A new
++  // start cannot change the roots/late PE selects while an old command drains.
++  always_ff @(posedge clk)
++    if (rst) begin p2_mode <= 0; p2_lo <= 0; p2_pi <= 0; p2_di <= 0; end
++    else begin
++      if (start) begin
++        p2_mode <= use_p2; p2_lo <= cmd.w4[15:0] >> 1; p2_pi <= 0; p2_di <= 0;
++      end
++      if (pop && last_k) p2_pi <= p2_pi + 1'b1;
++      if (d_pop) p2_di <= p2_di + 1'b1;
++    end
+   localparam int BW = $clog2(LANES);
+   localparam int PW = $clog2(DEPTH);
+   localparam int LM = 2, LA = 4;
+@@ -139,12 +197,12 @@ module otpu_mxu
+ `ifndef SYNTHESIS
+   // a replayed row (M > MCOLS) must fit the FIFO: its chunks (4-bit: two blocks each)
+   always @(posedge clk) if (!rst && start) begin
+-    if (int'(cmd.w6[23:16]) > ROWS) $fatal(1, "otpu_mxu: M %0d > ROWS %0d", cmd.w6[23:16], ROWS);
+-    if (int'(cmd.w6[23:16]) > MCOLS && ((cmd.flags[5:4] != WF_W8) ?
+-        (int'(cmd.w4[23:16]) + 1) / 2 : int'(cmd.w4[23:16])) > DEPTH)
++    if (int'(icmd.w6[23:16]) > ROWS) $fatal(1, "otpu_mxu: M %0d > ROWS %0d", icmd.w6[23:16], ROWS);
++    if (int'(icmd.w6[23:16]) > MCOLS && ((icmd.flags[5:4] != WF_W8) ?
++        (int'(icmd.w4[23:16]) + 1) / 2 : int'(icmd.w4[23:16])) > DEPTH)
+       $fatal(1, "otpu_mxu: a replayed row (M > MCOLS) must fit the FIFO: KB %0d, DEPTH %0d",
+-             cmd.w4[23:16], DEPTH);
+-    if (cmd.flags[6] && cmd.flags[5:4] != WF_W8 && 2 * int'(cmd.w6[23:16]) > MCOLS)
++             icmd.w4[23:16], DEPTH);
++    if (icmd.flags[6] && icmd.flags[5:4] != WF_W8 && 2 * int'(icmd.w6[23:16]) > MCOLS)
+       $fatal(1, "otpu_mxu: PAIR needs 2*M <= MCOLS");
+   end
+ `endif
+@@ -171,12 +229,12 @@ module otpu_mxu
+ 
+   // ================================================================== command queue (2)
+   // PAIR: 4-bit only; a row is ceil(KB/2) advances of one chunk each. KB is 8 bits, k0 above it
+-  wire        cmd_pair = cmd.flags[6] && cmd.flags[5:4] != WF_W8;
+-  wire [7:0]  cmd_KB8 = cmd.w4[23:16];
++  wire        cmd_pair = icmd.flags[6] && icmd.flags[5:4] != WF_W8;
++  wire [7:0]  cmd_KB8 = icmd.w4[23:16];
+   wire [15:0] cmd_KBa = cmd_pair ? (16'(cmd_KB8) + 16'd1) >> 1 : 16'(cmd_KB8);
+-  wire [31:0] cmd_total = 32'(cmd.w4[15:0]) * 32'(cmd_KBa);   // advances (chunk requests)
++  wire [31:0] cmd_total = 32'(icmd.w4[15:0]) * 32'(cmd_KBa);   // advances (chunk requests)
+   // cmd_total == 0 without the multiply (a product of two factors is zero iff one is)
+-  wire        cmd_tz = (cmd.w4[15:0] == 16'd0) || (cmd_KB8 == 8'd0);
++  wire        cmd_tz = (icmd.w4[15:0] == 16'd0) || (cmd_KB8 == 8'd0);
+ `ifndef SYNTHESIS
+   always @(posedge clk)
+     if (!rst && start && cmd_tz != (cmd_total == 0))
+@@ -213,38 +271,42 @@ module otpu_mxu
+   always_comb begin
+     int g;
+     cmd_e = '0;
+-    cmd_e.out   = cmd.w3;
++    cmd_e.out   = icmd.w3;
+     cmd_e.total = cmd_total;
+     cmd_e.tz    = cmd_tz;
+     cmd_e.KB    = 16'(cmd_KB8);
+     cmd_e.KBa   = cmd_KBa;
+     cmd_e.pair  = cmd_pair;
+-    for (int j = 0; j < MCOLS; j++) cmd_e.hi[j] = cmd_pair && 32'(j) >= 32'(cmd.w6[23:16]);
+-    cmd_e.mxo   = cmd.w3 + 32'(cmd.w6[23:16]) * 32'(cmd.w6[15:0]);
+-    cmd_e.M     = cmd.w6[23:16];
+-    cmd_e.run   = drain_run(cmd.w6[15:0]);
+-    cmd_e.ab    = cmd.w6[31:24];
+-    cmd_e.unit  = cmd.flags[0];
+-    cmd_e.rsc   = cmd.flags[7] && !cmd.flags[0];
+-    cmd_e.wf    = cmd.flags[5:4];
+-    cmd_e.acc   = cmd.flags[1];
+-    cmd_e.rmax  = cmd.flags[2];
+-    cmd_e.asc   = cmd.flags[3];
++    for (int j = 0; j < MCOLS; j++) cmd_e.hi[j] = cmd_pair && 32'(j) >= 32'(icmd.w6[23:16]);
++    cmd_e.mxo   = icmd.w3 + 32'(icmd.w6[23:16]) * 32'(icmd.w6[15:0]);
++    cmd_e.M     = icmd.w6[23:16];
++    cmd_e.run   = drain_run(icmd.w6[15:0]);
++    cmd_e.ab    = icmd.w6[31:24];
++    cmd_e.unit  = icmd.flags[0];
++    cmd_e.rsc   = icmd.flags[7] && !icmd.flags[0];
++    cmd_e.wf    = icmd.flags[5:4];
++    cmd_e.acc   = icmd.flags[1];
++    cmd_e.rmax  = icmd.flags[2];
++    cmd_e.asc   = icmd.flags[3];
+     cmd_e.go    = 1'b0;
+-    cmd_e.asa   = cmd.w2;
+-    for (int j = 0; j < MCOLS; j++) cmd_e.jo[j] = 32'(j) * 32'(cmd.w6[15:0]);
+-    g = (int'(cmd.w6[23:16]) + MCOLS - 1) / MCOLS;
++    cmd_e.asa   = icmd.w2;
++    for (int j = 0; j < MCOLS; j++) cmd_e.jo[j] = 32'(j) * 32'(icmd.w6[15:0]);
++    g = (int'(icmd.w6[23:16]) + MCOLS - 1) / MCOLS;
+     if (g < 1) g = 1;
+     cmd_e.G     = 8'(g);
+-    cmd_e.Ml    = MW'(int'(cmd.w6[23:16]) - (g - 1) * MCOLS);
+-    cmd_e.gs    = 32'(MCOLS) * 32'(cmd.w6[15:0]);
++    cmd_e.Ml    = MW'(int'(icmd.w6[23:16]) - (g - 1) * MCOLS);
++    cmd_e.gs    = 32'(MCOLS) * 32'(icmd.w6[15:0]);
+     cmd_e.g1    = (g == 1);
+     cmd_e.dnl   = (cmd_e.run < cmd_e.Ml) ? cmd_e.run : cmd_e.Ml;
+     cmd_e.dfl   = (cmd_e.Ml <= cmd_e.run);
+     // the ACT RAM columns its advances read: every column with replay (G > 1), else rows j < M
+     // (PAIR: and the high rows j < 2M); the others are no output's
+     for (int j = 0; j < MCOLS; j++)
+-      cmd_e.cm[j] = (g > 1) || 32'(j) < (cmd_pair ? 32'd2 : 32'd1) * 32'(cmd.w6[23:16]);
++      cmd_e.cm[j] = (g > 1) || 32'(j) < (cmd_pair ? 32'd2 : 32'd1) * 32'(icmd.w6[23:16]);
++    if (use_p2) begin
++      cmd_e.hi = cmd_pair ? MCOLS'(4'b1010) : '0;
++      cmd_e.cm = cmd_pair ? MCOLS'(4'b0011) : MCOLS'(4'b0001);
++    end
+   end
+ 
+   // Two heads (docs/mxu_systolic.md): the drain's head is h, the oldest command: its results are
+@@ -324,19 +386,19 @@ module otpu_mxu
+   wire cdone    = !c_w4 || c_pair || ck[0] || last_k;
+   // advance ck's chunk and scale entry are in the FIFOs: the next entries (one group), or entry
+   // ckc of the row (group 0 of several; the later groups find the whole row)
+-  wire f_av     = (p_G == 8'd1) ? (f_count != 0) : (cg != 0 || 32'(f_count) > 32'(ckc));
+-  wire s_av     = (p_G == 8'd1) ? (s_count != 0) : (cg != 0 || 32'(s_count) > 32'(ckc));
++  wire f_av     = !p2_present || ((p_G == 8'd1) ? (f_count != 0) : (cg != 0 || 32'(f_count) > 32'(ckc)));
++  wire s_av     = !p2_present || ((p_G == 8'd1) ? (s_count != 0) : (cg != 0 || 32'(s_count) > 32'(ckc)));
+   // pop: one block (PAIR: one chunk) advances into the pipeline; fpop: its chunk leaves the FIFO
+   // (4-bit without PAIR: after the high half, or after the row's last block; replay: in the row's
+   // last group). A row's first advance pops only once all of the row's chunks and scale entries
+   // are in the FIFOs (a later group finds them there), so a row never stalls in its middle: a
+   // cycle without a pop is a bubble between rows
+   wire [15:0] c_rch = (c_w4 && !c_pair) ? 16'((32'(c_KBa) + 1) / 2) : c_KBa;   // chunks a row
+-  wire row_in   = cg != 0 ||
+-                  (32'(f_count) >= 32'(c_rch) && (c_unit || 32'(s_count) >= 32'(c_rch)));
++  wire row_in   = (!p2_mode || p2_ready) && (!p2_present || cg != 0 ||
++                  (32'(f_count) >= 32'(c_rch) && (c_unit || 32'(s_count) >= 32'(c_rch))));
+   wire pop      = more && f_av && (c_unit || s_av) &&
+                   (ck != 0 || (row_in && (RFW+2)'(rows_live) + (RFW+2)'(rows_p) < (RFW+2)'(RF)));
+-  wire fpop     = pop && last_g && cdone;
++  wire fpop     = pop && last_g && cdone && p2_present;
+ `ifndef SYNTHESIS
+   always @(posedge clk) if (!rst) begin
+     if (more && ck != 0 && !pop) $fatal(1, "otpu_mxu: row stalled at advance %0d", ck);
+@@ -391,7 +453,7 @@ module otpu_mxu
+     end
+   end
+ 
+-  assign rdy = !i_act && !i_ini && (q_n < 2);
++  assign rdy = !i_act && !i_ini && (q_n < 2) && (!P2 || q_n == 0);
+   assign computing = pop;
+   assign pf_level  = f_count;
+   assign pf_starve = more && f_count == 0;
+@@ -449,7 +511,7 @@ module otpu_mxu
+   always @(posedge clk)
+     if (!rst && pop)
+       for (int j = 0; j < MCOLS; j++)
+-        if (!act_ren[j] && (!last_g || 32'(j) < (c_pair ? 32'd2 : 32'd1) * 32'(pop_e.Ml)))
++        if (!p2_mode && !act_ren[j] && (!last_g || 32'(j) < (c_pair ? 32'd2 : 32'd1) * 32'(pop_e.Ml)))
+           $fatal(1, "otpu_mxu: column %0d of an output row does not read its ACT block (M %0d)",
+                  j, p_M);
+   // co-sim statistic of the ACT RAM reads (otpu_slice prints them at the dump: rtlsim's
+@@ -544,7 +606,15 @@ module otpu_mxu
+   logic [D*8-1:0]      w0;                  // the chunk (FIFO read register)
+   logic [MCOLS*D*8-1:0] a0;
+   // S0's ACT RAM block and scale records are the ACT RAM's registered read
+-  assign a0 = act_data;
++  for (genvar j = 0; j < MCOLS; j++) begin : g_p2_act
++    localparam int R = j % 2;
++    assign a0[j*D*8 +: D*8] = (P2 && p2_mode) ? act_data[R*D*8 +: D*8] : act_data[j*D*8 +: D*8];
++  end
++  wire [MCOLS*64-1:0] as0;
++  for (genvar j = 0; j < MCOLS; j++) begin : g_p2_as
++    localparam int R = j % 2;
++    assign as0[j*64 +: 64] = (P2 && p2_mode) ? act_scale[R*64 +: 64] : act_scale[j*64 +: 64];
++  end
+   logic cu0, pr0, rs0;
+   logic [1:0] wf0;
+   logic [MCOLS-1:0] hi0;                    // PAIR: the columns of the high block
+@@ -646,17 +716,19 @@ module otpu_mxu
+   endfunction
+   // the low block: the advance's half (4-bit without PAIR) or the entry's low block
+   wire [63:0] blo0 = (w40 && !pr0 && m0.h) ? sr1 : sr0[63:0];
+-  bdec_t dlo1, dhi1;
++  bdec_t dlo1, dhi1, p2_dlo1, p2_dhi1;
+   logic  vlo1, vhi1;
+   logic [MCOLS-1:0][3:0][7:0] da1;
+   logic [MCOLS-1:0] hi1;
+   always_ff @(posedge clk) begin
++    p2_dlo1 <= bdec(p2_sr0[63:0], wf0, cu0 || rs0);
++    p2_dhi1 <= bdec(p2_sr1, wf0, cu0 || rs0);
+     dlo1 <= bdec(blo0, wf0, cu0 || rs0);
+     dhi1 <= bdec(sr1, wf0, cu0 || rs0);
+     vlo1 <= m0.v;
+     vhi1 <= m0.v && m0.o;
+     for (int j = 0; j < MCOLS; j++) begin
+-      da1[j] <= act_scale[j*64 + 32 +: 32];
++      da1[j] <= as0[j*64 + 32 +: 32];
+       hi1[j] <= hi0[j];
+     end
+   end
+@@ -670,6 +742,10 @@ module otpu_mxu
+         logic        v;
+         s = hi1[j] ? dhi1.s[g] : dlo1.s[g];
+         m = hi1[j] ? dhi1.m[g] : dlo1.m[g];
++        if (P2 && p2_mode && j >= 2) begin
++          s = hi1[j] ? p2_dhi1.s[g] : p2_dlo1.s[g];
++          m = hi1[j] ? p2_dhi1.m[g] : p2_dlo1.m[g];
++        end
+         v = hi1[j] ? vhi1 : vlo1;
+         sh = s - 11'(da1[j][g / 2]);
+         bm2[j][g] <= (v && !sh[10]) ? 17'(17'(m) << sh[4:0]) : 17'd0;
+@@ -692,17 +768,18 @@ module otpu_mxu
+     return {x[31], 31'd0};
+   endfunction
+   wire [4:0] wk = (wf0 == WF_W8) ? 5'd16 : (wf0 == WF_NV) ? 5'd13 : 5'd11;
+-  logic [31:0] sw1;
++  logic [31:0] sw1, p2_sw1;
+   logic [MCOLS-1:0][31:0] sap1;
+   always_ff @(posedge clk) begin
+     sw1 <= sw0;
+-    for (int j = 0; j < MCOLS; j++) sap1[j] <= fp_pow2m(act_scale[j*64 +: 32], wk);
++    p2_sw1 <= cu0 ? F_ONE : p2_sr0[95:64];
++    for (int j = 0; j < MCOLS; j++) sap1[j] <= fp_pow2m(as0[j*64 +: 32], wk);
+   end
+ `ifndef SYNTHESIS
+   always @(posedge clk)
+     for (int j = 0; j < MCOLS; j++)
+-      if (fp_pow2m(act_scale[j*64 +: 32], wk) != fp_mul(act_scale[j*64 +: 32], wpow))
+-        $fatal(1, "otpu_mxu: Sa %h * 2^-%0d is not fp_mul's", act_scale[j*64 +: 32], wk);
++      if (fp_pow2m(as0[j*64 +: 32], wk) != fp_mul(as0[j*64 +: 32], wpow))
++        $fatal(1, "otpu_mxu: Sa %h * 2^-%0d is not fp_mul's", as0[j*64 +: 32], wk);
+ `endif
+ 
+   // ---- the systolic array (docs/mxu_systolic.md). The chunk is decoded once (S1), position i
+@@ -720,8 +797,20 @@ module otpu_mxu
+   for (genvar i = 0; i < D; i++) begin : g_wsk
+     otpu_skew #(.W(16), .N(i % CLS)) u_w (.clk, .en(1'b1), .d(wd[i]), .q(wc[0][i]));
+   end
++  logic [D-1:0][15:0] p2_wd, p2_root;
++  if (P2) begin : g_second_root
++    always_ff @(posedge clk)
++      for (int i = 0; i < D; i++) p2_wd[i] <=
++        {wsel(p2_w0, i, 1'b1, wf0), wsel(p2_w0, i, m0.h, wf0)};
++    // Keep global j skew in *all* paths. The second root reaches column 2
++    // through one explicit hop plus its PE WREG, aligned with legacy column 2.
++    for (genvar i = 0; i < D; i++) begin : g_w
++      otpu_skew #(.W(16), .N(i % CLS + 1)) u_w (.clk, .en(1'b1), .d(p2_wd[i]), .q(p2_root[i]));
++    end
++  end else assign p2_root = '0;
+   always_ff @(posedge clk)
+-    for (int j = 1; j < MCOLS; j++) wc[j] <= wc[j-1];
++    for (int j = 1; j < MCOLS; j++)
++      wc[j] <= (P2 && p2_mode && j == 2) ? p2_root : wc[j-1];
+   logic [7:0] as_k [MCOLS][D];
+   logic signed [23:0] preg [MCOLS][D];                // running sums (the DSPs' P registers;
+                                                       // a chain's last: its P, unregistered)
+@@ -739,7 +828,8 @@ module otpu_mxu
+       // column's hop: a copy of wc[j]
+       localparam int JW = (j == 0) ? 0 : j - 1;
+       otpu_pe #(.FIRST(i % CLS == 0), .LAST(i % CLS == CLS - 1), .WREG(j != 0)) u_pe (
+-        .clk, .en(1'b1), .act(as_k[j][i]), .wlo(wc[JW][i][7:0]), .whi(wc[JW][i][15:8]),
++        .clk, .en(1'b1), .act(as_k[j][i]), .wlo((P2 && p2_mode && j == 2) ? p2_root[i][7:0] : wc[JW][i][7:0]),
++        .whi((P2 && p2_mode && j == 2) ? p2_root[i][15:8] : wc[JW][i][15:8]),
+         .sel(c_hi[j]),
+         .pcin((i % CLS == 0) ? 48'd0 : pc[j][(i % CLS == 0) ? i : i - 1]), .pcout(pc[j][i]),
+         .p(preg[j][i]));
+@@ -778,7 +868,8 @@ module otpu_mxu
+   // the row's last block, PAIR and M at S0 + LROW; Sw and the Sa' from S1
+   logic             tl_v, tl_pr;
+   logic [7:0]       tl_M;
+-  logic [31:0]      tl_sw;
++  logic [31:0]      tl_sw, p2_tl_sw;
++  otpu_skew #(.W(32), .N(LROW - 1)) u_p2_ts (.clk, .en(1'b1), .d(p2_sw1), .q(p2_tl_sw));
+   logic [MCOLS-1:0][31:0] tl_sa;
+   otpu_delay #(.W(1 + 1 + 8), .N(LROW)) u_tl (.clk, .en(1'b1), .d({m0.v && m0.last, pr0, M0}),
+                                              .q({tl_v, tl_pr, tl_M}));
+@@ -789,7 +880,7 @@ module otpu_mxu
+   logic             rv;
+   logic [MCOLS-1:0][47:0] rowi;
+   logic [MCOLS-1:0][31:0] rsa;
+-  logic [31:0]      rsw;
++  logic [31:0]      rsw, p2_rsw;
+   always_ff @(posedge clk) begin
+     rv <= !rst && tl_v;
+     for (int j = 0; j < MCOLS; j++) begin
+@@ -801,6 +892,12 @@ module otpu_mxu
+     end
+     rsa <= tl_sa;
+     rsw <= tl_sw;
++    p2_rsw <= p2_tl_sw;
++    if (P2 && p2_mode) begin
++      rowi[0] <= acc_al[0] + (tl_pr ? acc_al[1] : 48'd0);
++      rowi[1] <= acc_al[2] + (tl_pr ? acc_al[3] : 48'd0);
++      rsa[1] <= tl_sa[2];
++    end
+   end
+ 
+   // ================================================================== result FIFO
+@@ -810,7 +907,7 @@ module otpu_mxu
+   // head row and the row after it are registered (rh0, rh1) and the last pop picks the head
+   // (rfh). One RAM copy per read address: a single read port each infers as LUT RAM.
+   // A row: MCOLS integers, MCOLS Sa', Sw
+-  localparam int RW_ = MCOLS * 48 + MCOLS * 32 + 32;
++  localparam int RW_ = MCOLS * 48 + MCOLS * 32 + 32 + (P2 ? 32 : 0);
+   logic [RFW-1:0] rf_q, rf_t;
+   logic [RFW:0]   rf_n;
+   logic           rf_hs;                     // the last cycle popped a row
+@@ -819,7 +916,8 @@ module otpu_mxu
+   logic [2:0][RW_-1:0] rq;                   // rows rf_q + c, as they are after this cycle
+   logic [2:0][RFW-1:0] rf_qc;
+   always_comb begin
+-    rowp = {rsw, rsa, rowi};
++    if (P2) rowp = {p2_rsw, rsw, rsa, rowi};
++    else rowp = {rsw, rsa, rowi};
+     for (int c = 0; c < 3; c++) rf_qc[c] = rf_q + RFW'(c);
+   end
+   // each copy has its own write enable and address (replicas of rv and rf_t): one register
+@@ -850,6 +948,7 @@ module otpu_mxu
+   wire [MCOLS-1:0][31:0] rfh_sa = rfh[MCOLS * 48 +: MCOLS * 32];
+   wire [31:0]            rfh_sw = rfh[MCOLS * 80 +: 32];
+ 
++  wire [31:0] rfh_sw2 = P2 ? 32'(rfh >> (MCOLS * 80 + 32)) : rfh_sw;
+   // ================================================================== drain
+   // lanes this cycle: results dj .. dj+ncnt-1 of the head row, stopping at a bank conflict
+   logic [31:0] drow [MCOLS];                 // replay: dad of the head row's group 0
+@@ -913,7 +1012,7 @@ module otpu_mxu
+       if (32'(dj) + 32'(k) < MCOLS) begin
+         dx_l[k] = rfh_i[MW'(dj) + MW'(k)];
+         dsa_l[k] = rfh_sa[MW'(dj) + MW'(k)];
+-        dcol_l[k] = 8'(dj) + 8'(k);
++        dcol_l[k] = p2_mode ? 8'd0 : 8'(dj) + 8'(k);
+       end
+   end
+ `ifndef SYNTHESIS
+@@ -962,22 +1061,25 @@ module otpu_mxu
+   logic [NL-1:0][7:0]  lo_col;
+   logic [NL-1:0][47:0] p1_x;
+   logic [NL-1:0][31:0] p1_sa;
+-  logic [31:0]         p1_sw;
++  logic [NL-1:0][31:0] p1_sw;
+   f32_t                lo_y [NL];
+   always_ff @(posedge clk)
+     if (rst) p1 <= '0;
+     else if (t_gnt) begin
+       p1.v <= drain_go;
+       p1.m <= drain_go ? dln : '0;
++      if (P2 && p2_mode && p2_di >= p2_lo)
++        for (int k = 0; k < NL; k++) if (32'(dj) + k == 0) p1.m[k] <= 1'b0;
+       p1.ad <= dal;
+       p1.col <= dcol_l;
+     end
+   always_ff @(posedge clk)
+     if (t_gnt) begin
+-      p1_x <= dx_l; p1_sa <= dsa_l; p1_sw <= rfh_sw;
++      p1_x <= dx_l; p1_sa <= dsa_l; for (int k = 0; k < NL; k++)
++        p1_sw[k] <= (P2 && p2_mode && 32'(dj) + k == 1) ? rfh_sw2 : rfh_sw;
+     end
+   for (genvar k = 0; k < NL; k++) begin : g_lane
+-    otpu_mx_lane #(.LM(LM)) u_l (.clk, .en(t_gnt), .x(p1_x[k]), .sw(p1_sw), .sa(p1_sa[k]),
++    otpu_mx_lane #(.LM(LM)) u_l (.clk, .en(t_gnt), .x(p1_x[k]), .sw(p1_sw[k]), .sa(p1_sa[k]),
+                                  .y(lo_y[k]));
+   end
+   // the picks' addresses and columns in a delay line; their valid and lane bits in reset
+@@ -1166,7 +1268,7 @@ module otpu_mxu
+     // banks)
+     if (al_go) begin
+       for (int k = 0; k < LANES; k++) begin
+-        if (32'(al_i) + 32'(k) < 32'(c_M)) begin
++        if (32'(al_i) + 32'(k) < (p2_mode ? 32'd1 : 32'(c_M))) begin
+           t_ren_c[k] = 1'b1;
+           t_raddr_c[k] = c_asa + 32'(al_i) + 32'(k);
+         end
+@@ -1245,18 +1347,18 @@ module otpu_mxu
+         qn = qn + 1;
+         if (!cmd_tz) begin
+           i_ini  <= 1'b1;
+-          i_left <= cmd_total;
++          i_left <= use_p2 ? 32'(cmd.w4[15:0] >> 1) * 32'(cmd_KBa) : cmd_total;
+           i_KB   <= cmd_KBa;
+-          i_rs   <= cmd.w5;
+-          i_srs  <= cmd.w7;
+-          i_unit <= cmd.flags[0];
+-          i_rsc  <= cmd.flags[7] && !cmd.flags[0];
+-          i_wf   <= cmd.flags[5:4];
+-          i_w4   <= (cmd.flags[5:4] != WF_W8);
++          i_rs   <= icmd.w5;
++          i_srs  <= icmd.w7;
++          i_unit <= icmd.flags[0];
++          i_rsc  <= icmd.flags[7] && !icmd.flags[0];
++          i_wf   <= icmd.flags[5:4];
++          i_w4   <= (icmd.flags[5:4] != WF_W8);
+           i_pair <= cmd_pair;
+-          i_k0   <= cmd.w4[31:24];
+-          row_addr <= cmd.w1; chunk_addr <= cmd.w1;
+-          srow_addr <= cmd.w2;
++          i_k0   <= icmd.w4[31:24];
++          row_addr <= icmd.w1; chunk_addr <= icmd.w1;
++          srow_addr <= icmd.w2;
+         end
+       end
+       if (i_ini) begin
+@@ -1353,7 +1455,7 @@ module otpu_mxu
+           f_rd <= f_head;
+           f_rdl <= {FG{f_head}};
+           if (!c_unit) s_rd <= s_head;
+-        end else if (cdone) begin
++        end else if (cdone && p2_present) begin
+           f_rd <= f_rd + 1;
+           for (int g = 0; g < FG; g++) f_rdl[g] <= f_rdl[g] + 1;
+           if (!c_unit) s_rd <= s_rd + 1;
+@@ -1437,7 +1539,7 @@ module otpu_mxu
+           for (int j = 0; j < MCOLS; j++)
+             if (32'(j) >= 32'(al_i) && 32'(j) < 32'(al_i) + LANES)
+               alpha[j] <= t_rdata[$clog2(LANES)'(32'(j) - 32'(al_i))];
+-          if (32'(al_i) + LANES >= 32'(c_M)) al_st <= 2'd2;
++          if (32'(al_i) + LANES >= (p2_mode ? 32'd1 : 32'(c_M))) al_st <= 2'd2;
+           else begin
+             al_i <= al_i + 8'(LANES);
+             al_st <= 2'd0;
+@@ -1458,7 +1560,7 @@ module otpu_mxu
+       rl_nz <= (pop && ck == 0 && !pn) || (rl_nz && !(rows_live == 1 && d_pop));
+       // the pop head moves to the next command once the head's chunks have all popped, if the
+       // pipeline treats both alike (PAIR, and M under PAIR: pr0, hi0 and M0 are read late)
+-      if (!pn && !cl_ld && c_left == 0 && q_n == 2'd2 && n.go && !c_done &&
++      if (!P2 && !pn && !cl_ld && c_left == 0 && q_n == 2'd2 && n.go && !c_done &&
+           n.pair == h.pair && (!h.pair || n.M == h.M)) begin
+         pnx = 1'b1;
+         c_left <= n.total;
+@@ -1496,7 +1598,7 @@ module otpu_mxu
+         dj <= '0;
+         for (int j = 0; j < MCOLS; j++) begin
+           logic [31:0] a;
+-          a = (start && q_n == 2'd1) ? cmd.w3 + 32'(j) * 32'(cmd.w6[15:0]) : n.out + n.jo[j];
++          a = (start && q_n == 2'd1) ? icmd.w3 + 32'(j) * 32'(icmd.w6[15:0]) : n.out + n.jo[j];
+           dad[j] <= a;
+           drow[j] <= a;
+           if (j < NL) dal[j] <= a;
+@@ -1512,7 +1614,7 @@ module otpu_mxu
+       if (start && q_n == 0) begin
+         for (int j = 0; j < MCOLS; j++) begin
+           logic [31:0] a;
+-          a = cmd.w3 + 32'(j) * 32'(cmd.w6[15:0]);
++          a = icmd.w3 + 32'(j) * 32'(icmd.w6[15:0]);
+           dad[j] <= a;
+           drow[j] <= a;
+           if (j < NL) dal[j] <= a;
+@@ -1667,3 +1769,122 @@ module otpu_skew #(parameter int W = 8, parameter int N = 1) (
+     assign q = r[N-1];
+   end
+ endmodule
++
++// Ordered second prefetch context for P2 (FP4 PAIR or INT8). Each FIFO has
++// DEPTH reserved slots; port A has 128 in-flight tags. K progression belongs
++// to the common consumer, not to this independently backpressured issuer.
++module otpu_mxu_p2_feed
++  import otpu_pkg::*;
++#(parameter int D = 128, DEPTH = 1024) (
++  input logic clk, rst, start,
++  input cmd_t cmd,
++  input logic pop,
++  output logic ready,
++  output logic [D*8-1:0] w0,
++  output logic [95:0] sr0,
++  output logic [63:0] sr1,
++  output logic a_req, output logic [31:0] a_addr,
++  input logic a_gnt, a_rvalid, input logic [255:0] a_rdata,
++  output logic b_req, output logic [31:0] b_addr,
++  input logic b_gnt, b_rvalid, input logic [D*8-1:0] b_rdata
++);
++  localparam int PW = $clog2(DEPTH), TD = 128;
++  logic unit_w, w4;
++  logic [15:0] adv, bk, sk, sn, bn, nr;
++  logic [7:0] k0;
++  logic [31:0] br, ba, sa, rs, srs;
++  logic b_active, s_active, sw_phase;
++  logic [PW:0] f_count, s_count, b_res, s_res;
++  logic [PW-1:0] ft, fh, st, sh;
++  typedef struct packed { logic sw, w4; logic [4:0] off; } tag_t;
++  tag_t tags[TD], tag;
++  logic [6:0] th, tt;
++  logic [7:0] nt;
++  logic [31:0] sw;
++  logic [159:0] sd, sq;
++  logic scpl;
++  wire [31:0] data_addr = sa + (w4 ? 32'd8 + 32'(k0)*4 + 32'(sk)*8 :
++                                                         32'd4 + 32'(k0) + 32'(sk));
++  assign b_req = !rst && b_active && b_res < DEPTH && b_gnt;
++  assign b_addr = ba >> 2;
++  assign a_req = !rst && s_active && nt < TD &&
++                  (sw_phase || s_res < DEPTH) && a_gnt;
++  assign a_addr = (sw_phase ? sa : data_addr) >> 2;
++  assign tag = tags[th];
++  assign scpl = a_rvalid && !tag.sw;
++  always_comb begin
++    sd = '0;
++    sd[95:64] = sw;
++    if (tag.w4) begin
++      sd[63:0] = {32'd0, a_rdata[tag.off*8 +: 32]};
++      sd[159:96] = {32'd0, a_rdata[(tag.off+4)*8 +: 32]};
++    end else sd[7:0] = a_rdata[tag.off*8 +: 8];
++  end
++  otpu_ram_1r1w #(.W(D*8), .N(DEPTH), .STYLE("block")) u_weights (
++    .clk, .we(b_rvalid && !rst), .wa(ft), .wd(b_rdata), .re(1'b1), .ra(fh), .rd(w0));
++  otpu_ram_1r1w #(.W(160), .N(DEPTH), .STYLE("block")) u_scales (
++    .clk, .we(scpl && !rst), .wa(st), .wd(sd), .re(1'b1), .ra(sh), .rd(sq));
++  assign sr0 = sq[95:0];
++  assign sr1 = sq[159:96];
++  assign ready = f_count >= adv && (unit_w || s_count >= adv);
++  always_ff @(posedge clk) begin
++    if (rst) begin
++      b_active <= 0; s_active <= 0;
++      ft <= 0; fh <= 0; st <= 0; sh <= 0;
++      f_count <= 0; s_count <= 0; b_res <= 0; s_res <= 0;
++      th <= 0; tt <= 0; nt <= 0;
++      adv <= 0; unit_w <= 0; w4 <= 0;
++    end else begin
++      if (start) begin
++        logic [31:0] lo;
++        lo = 32'(cmd.w4[15:0] >> 1);
++        unit_w <= cmd.flags[0]; w4 <= cmd.flags[5:4] != 0;
++        adv <= cmd.flags[5:4] != 0 ? (16'(cmd.w4[23:16])+1)/2 : 16'(cmd.w4[23:16]);
++        nr <= cmd.w4[15:0] - 16'(lo);
++        k0 <= cmd.w4[31:24];
++        rs <= cmd.w5; srs <= cmd.w7;
++        br <= cmd.w1 + lo*cmd.w5; ba <= cmd.w1 + lo*cmd.w5;
++        sa <= cmd.w2 + lo*cmd.w7;
++        bk <= 0; sk <= 0; bn <= 0; sn <= 0;
++        b_active <= 1; s_active <= !cmd.flags[0]; sw_phase <= 1;
++      end
++      if (b_req) begin
++        if (bk + 1 == adv) begin
++          bk <= 0; bn <= bn + 1;
++          br <= br + rs; ba <= br + rs;
++          if (bn + 1 == nr) b_active <= 0;
++        end else begin bk <= bk + 1; ba <= ba + D; end
++      end
++      if (a_req) begin
++        tags[tt] <= {sw_phase, w4, sw_phase ? sa[4:0] : data_addr[4:0]};
++        tt <= tt + 1;
++        if (sw_phase) sw_phase <= 0;
++        else if (sk + 1 == adv) begin
++          sk <= 0; sn <= sn + 1; sa <= sa + srs; sw_phase <= 1;
++          if (sn + 1 == nr) s_active <= 0;
++        end else sk <= sk + 1;
++      end
++      if (a_rvalid) begin
++        th <= th + 1;
++        if (tag.sw) sw <= a_rdata[tag.off*8 +: 32];
++      end
++      nt <= nt + 8'(a_req) - 8'(a_rvalid);
++      if (b_rvalid) ft <= ft + 1;
++      if (scpl) st <= st + 1;
++      if (pop) begin fh <= fh + 1; if (!unit_w) sh <= sh + 1; end
++      f_count <= f_count + (b_rvalid ? 1 : 0) - (pop ? 1 : 0);
++      s_count <= s_count + (scpl ? 1 : 0) - ((pop && !unit_w) ? 1 : 0);
++      b_res <= b_res + (b_req ? 1 : 0) - (pop ? 1 : 0);
++      s_res <= s_res + ((a_req && !sw_phase) ? 1 : 0) - ((pop && !unit_w) ? 1 : 0);
++    end
++  end
++`ifndef SYNTHESIS
++  always @(posedge clk) if (!rst) begin
++    if (pop && (f_count == 0 || (!unit_w && s_count == 0))) $fatal(1, "P2 FIFO underflow");
++    if (f_count > DEPTH || s_count > DEPTH || b_res > DEPTH || s_res > DEPTH || nt > TD)
++      $fatal(1, "P2 FIFO overflow");
++    if (start && (b_active || s_active || b_res != 0 || s_res != 0 || nt != 0))
++      $fatal(1, "P2 start before feed drained");
++  end
++`endif
++endmodule
+diff --git a/rtl/top/otpu_slice.sv b/rtl/top/otpu_slice.sv
+index 4f8d7757..7d8ac3b6 100644
+--- a/rtl/top/otpu_slice.sv
++++ b/rtl/top/otpu_slice.sv
+@@ -48,6 +48,7 @@ module otpu_slice
+   parameter int WPB        = 2,       // TMEM writes per bank per cycle
+   parameter int MXU_IMPL   = 2,       // MXU dot product: 2 systolic, the only one (docs/mxu_systolic.md)
+   parameter int MXU_CL     = 16,      // cascade chain length
++  parameter bit MXU_P2     = 1'b0, // experimental second ordered A/B feed (no board integration)
+   parameter int MXU_E      = 0,       // MXU epilogue lanes (0: MCOLS / 2; otpu_mxu E)
+   parameter int QUANT_XD   = 1024,    // quantizer row buffer chunks (0: two passes over TMEM; otpu_quant XD)
+   parameter int VPU_CL     = (LANES >= 8) ? LANES / 4 : 1,  // VPU lanes with the composite functions
+@@ -93,6 +94,14 @@ module otpu_slice
+   input  logic [31:0]   ld_n,
+   output logic          ld_busy,
+   // DRAM
++  output logic          a2_req,
++  output logic [31:0]   a2_addr,
++  input  logic          a2_rdy, a2_rvalid,
++  input  logic [255:0]  a2_rdata,
++  output logic          b2_req,
++  output logic [31:0]   b2_addr,
++  input  logic          b2_rdy, b2_rvalid,
++  input  logic [D*8-1:0] b2_rdata,
+   input  logic          a_rdy,
+   input  logic          b_rdy,
+   input  logic          sw_rdy,
+@@ -495,7 +504,7 @@ module otpu_slice
+     .ss_y_v, .ss_y_d, .ss_o_v, .ss_o_d);
+ 
+   otpu_mxu #(.D(D), .MCOLS(MCOLS), .ROWS(ACT_ROWS), .DEPTH(FIFO_DEPTH), .LANES(ULANES), .IMPL(MXU_IMPL),
+-             .CL(MXU_CL), .E(MXU_E), .SID(SID)) u_mxu (
++             .CL(MXU_CL), .E(MXU_E), .P2(MXU_P2), .SID(SID)) u_mxu (
+     .clk, .rst(rst_mxu), .start(ustart[U_MXU]), .go(urel), .cmd(ucmd[U_MXU]), .rdy(r_mxu), .done(d_mxu),
+     .computing(mxu_pop), .pf_level(mxu_level), .pf_starve(mxu_starve), .pf_block(mxu_block),
+     .pf_u(mxu_u), .pf_uv(mxu_uv),
+@@ -503,6 +512,8 @@ module otpu_slice
+     .a_req(mxu_areq), .a_addr(mxu_aaddr), .a_gnt(mxu_agnt), .a_rvalid, .a_rdata,
+     .b_req(mxu_breq), .b_addr(mxu_baddr), .b_gnt(mxu_bgnt), .b_rvalid(b_rvalid_i && !b_rtag_i),
+     .b_rdata(b_rdata_i),
++    .a2_req, .a2_addr, .a2_gnt(a2_rdy), .a2_rvalid, .a2_rdata,
++    .b2_req, .b2_addr, .b2_gnt(b2_rdy), .b2_rvalid, .b2_rdata,
+     .t_ren(mxu_ren), .t_raddr(mxu_raddr), .t_rdata(r_data[P_MXU][ULANES-1:0]),
+     .t_wen(mxu_wen), .t_waddr(mxu_waddr), .t_wdata(mxu_wdata), .t_gnt(gnt[G_MXU]));
+ 
+diff --git a/tests/rtl/tb_mxu_p2.sv b/tests/rtl/tb_mxu_p2.sv
+new file mode 100644
+index 00000000..8a29d31c
+--- /dev/null
++++ b/tests/rtl/tb_mxu_p2.sv
+@@ -0,0 +1,167 @@
++// MXU boundary: real four-column array + finite FIFOs, registered ACT/TMEM.
++// Two independent ordered ideal DRAM services, each up to 128 B/core cycle.
++// This is intentionally not a board/native/HBM bandwidth model.
++module tb_mxu_p2;
++  import otpu_pkg::*;
++  parameter bit P2 = 1;
++  parameter int DEPTH = 256;
++  localparam int D = 128, C = 4, L = 8, AB = 256, TW = 65536;
++  logic clk = 0, rst = 1, start = 0, go = 0;
++  always #5 clk = ~clk;
++  cmd_t cmd, commands[64];
++  logic rdy, done, computing;
++  logic [15:0] act_blk, act_blk2;
++  logic [C-1:0] act_hi, act_ren;
++  logic [7:0] act_grp;
++  logic [C*D*8-1:0] act_data;
++  logic [C*64-1:0] act_scale;
++  logic [L-1:0] t_ren, t_wen;
++  logic [L-1:0][31:0] t_raddr, t_rdata, t_waddr, t_wdata;
++  logic t_gnt;
++  logic [1:0] ar, br, ag, bg, av = 0, bv = 0;
++  logic [1:0][31:0] aa, ba;
++  logic [1:0][255:0] ad;
++  logic [1:0][D*8-1:0] bd;
++  logic [D*8-1:0] acts[C*AB];
++  logic [63:0] scales[C*AB];
++  logic [31:0] tm[TW];
++  byte unsigned dram[1<<27];
++  int cycles = 0, lat = 2, stall = 0, ncmd = 1, nb, fd, rc;
++  int ac[2], bc[2], apop[2], bpop[2], writes = 0, dones = 0;
++  int aq[2][$], bq[2][$], atime[2][$], btime[2][$];
++  logic [31:0] rng = 32'h12345678;
++  string dir;
++  logic [63:0] trace_hash = 64'hc0decafe12345678;
++  function automatic logic [63:0] mix(input logic [63:0] h, input logic [63:0] x);
++    return {h[56:0],h[63:57]} ^ x ^ 64'h9e3779b97f4a7c15;
++  endfunction
++  // Hash all legacy boundary handshakes/addresses/data at every cycle, including
++  // stalls and prefetch-before-go. Invalid payloads are excluded deliberately.
++  always @(posedge clk) if (!rst) begin
++    trace_hash = mix(trace_hash,64'({rdy,done,computing,act_ren,act_hi,act_grp,act_blk,act_blk2}));
++    for (int s = 0; s < 2; s++) begin
++      trace_hash = mix(trace_hash,64'({ar[s],br[s]}));
++      if (ar[s]) trace_hash = mix(trace_hash,64'(aa[s]));
++      if (br[s]) trace_hash = mix(trace_hash,64'(ba[s]));
++    end
++    trace_hash = mix(trace_hash,64'({t_ren,t_wen,t_gnt}));
++    for (int l = 0; l < L; l++) begin
++      if (t_ren[l]) trace_hash = mix(trace_hash,64'(t_raddr[l]));
++      if (t_wen[l]) trace_hash = mix(trace_hash,{t_waddr[l],t_wdata[l]});
++    end
++  end
++  otpu_mxu #(.D(D), .MCOLS(C), .ROWS(C), .DEPTH(DEPTH), .LANES(L), .P2(P2)) dut (
++    .clk, .rst, .start, .go, .cmd, .rdy, .done, .computing,
++    .pf_level(), .pf_starve(), .pf_block(), .pf_u(), .pf_uv(),
++    .act_blk, .act_blk2, .act_hi, .act_grp, .act_ren, .act_data, .act_scale,
++    .a_req(ar[0]), .a_addr(aa[0]), .a_gnt(ag[0]), .a_rvalid(av[0]), .a_rdata(ad[0]),
++    .b_req(br[0]), .b_addr(ba[0]), .b_gnt(bg[0]), .b_rvalid(bv[0]), .b_rdata(bd[0]),
++    .a2_req(ar[1]), .a2_addr(aa[1]), .a2_gnt(ag[1]), .a2_rvalid(av[1]), .a2_rdata(ad[1]),
++    .b2_req(br[1]), .b2_addr(ba[1]), .b2_gnt(bg[1]), .b2_rvalid(bv[1]), .b2_rdata(bd[1]),
++    .t_ren, .t_raddr, .t_rdata, .t_wen, .t_waddr, .t_wdata, .t_gnt);
++  always_comb begin
++    for (int s = 0; s < 2; s++) begin
++      ag[s] = !rst && ((rng >> (s*4)) % 100 >= stall);
++      bg[s] = !rst && ((rng >> (s*4+2)) % 100 >= stall);
++    end
++    t_gnt = !rst && ((rng >> 11) % 100 >= stall);
++  end
++  always @(posedge clk) begin
++    logic [L-1:0] banks;
++    cycles <= cycles + 1;
++    rng <= {rng[30:0], rng[31] ^ rng[21] ^ rng[1] ^ rng[0]};
++    if (cycles > 5000000) $fatal(1, "timeout");
++    if (!rst) begin
++      if (dut.p2_mode && act_ren[3:2] != 0) $fatal(1, "P2 reads ACT2/3");
++      for (int j = 0; j < C; j++) if (act_ren[j]) begin
++        int block_;
++        block_ = act_hi[j] ? int'(act_blk2) : int'(act_blk);
++        if (block_ >= AB || act_grp != 0) $fatal(1, "ACT address");
++        act_data[j*D*8 +: D*8] <= acts[j*AB + block_];
++        act_scale[j*64 +: 64] <= scales[j*AB + block_];
++      end
++      if (t_gnt) begin
++        banks = '0;
++        for (int l = 0; l < L; l++) begin
++          if (t_ren[l]) begin
++            if (t_raddr[l] >= TW) $fatal(1, "TMEM read range");
++            t_rdata[l] <= tm[t_raddr[l]];
++          end
++          if (t_wen[l]) begin
++            if (t_waddr[l] >= TW || banks[t_waddr[l]%L]) $fatal(1, "TMEM write range/bank");
++            banks[t_waddr[l]%L] = 1;
++            tm[t_waddr[l]] <= t_wdata[l]; writes++;
++          end
++        end
++      end
++      if (done) dones++;
++    end
++  end
++  // Registered returns, independently stalled. Requests of each port remain ordered.
++  always @(negedge clk) begin
++    av = 0; bv = 0;
++    if (!rst) for (int s = 0; s < 2; s++) begin
++      int addr_;
++      if (aq[s].size() != 0 && atime[s][0] <= cycles &&
++          ((rng >> (s+7)) % 100 >= stall)) begin
++        addr_ = aq[s].pop_front(); rc = atime[s].pop_front();
++        for (int k = 0; k < 32; k++) ad[s][k*8 +: 8] = dram[addr_+k];
++        av[s] = 1; apop[s]++;
++      end
++      if (bq[s].size() != 0 && btime[s][0] <= cycles &&
++          ((rng >> (s+9)) % 100 >= stall)) begin
++        addr_ = bq[s].pop_front(); rc = btime[s].pop_front();
++        for (int k = 0; k < D; k++) bd[s][k*8 +: 8] = dram[addr_+k];
++        bv[s] = 1; bpop[s]++;
++      end
++    end
++  end
++  always @(posedge clk) if (!rst) for (int s = 0; s < 2; s++) begin
++    if (ar[s]) begin
++      if (!ag[s] || (aa[s]*4 & ~31)+32 > nb) $fatal(1, "A request");
++      aq[s].push_back(int'(aa[s]*4 & ~31)); atime[s].push_back(cycles+lat); ac[s]++;
++    end
++    if (br[s]) begin
++      if (!bg[s] || ba[s]*4+D > nb) $fatal(1, "B request");
++      bq[s].push_back(int'(ba[s]*4)); btime[s].push_back(cycles+lat); bc[s]++;
++    end
++  end
++  initial begin
++    if (!$value$plusargs("dir=%s", dir)) $fatal(1, "dir required");
++    rc = $value$plusargs("lat=%d", lat); rc = $value$plusargs("stall=%d", stall);
++    rc = $value$plusargs("ncmd=%d", ncmd); rc = $value$plusargs("nb=%d", nb);
++    if (nb > (1<<27)) $fatal(1, "DRAM capacity");
++    fd = $fopen({dir,"/dram.bin"}, "rb"); rc = $fread(dram,fd,0,nb); $fclose(fd);
++    if (rc != nb) $fatal(1, "short DRAM");
++    $readmemh({dir,"/act.hex"}, acts); $readmemh({dir,"/scale.hex"}, scales);
++    $readmemh({dir,"/tmem.hex"}, tm); $readmemh({dir,"/cmd.hex"}, commands, 0, ncmd-1);
++    repeat (5) @(negedge clk);
++    rst = 0;
++    for (int c = 0; c < ncmd; c++) begin
++      int begin_, wbegin;
++      while (!rdy) @(negedge clk);
++      begin_ = cycles; wbegin = writes;
++      cmd = commands[c]; start = 1;
++      @(negedge clk); start = 0;
++      // Exercise prefetch before release; no output is allowed before go.
++      repeat (7) begin
++        @(negedge clk);
++        if (writes != wbegin) $fatal(1, "write before go");
++      end
++      go = 1; @(negedge clk); go = 0;
++      while (!done) @(negedge clk);
++      $display("RESULT cmd=%0d cycles=%0d a0=%0d b0=%0d a1=%0d b1=%0d writes=%0d mode=%0d",
++                c, cycles-begin_, ac[0], bc[0], ac[1], bc[1], writes, dut.p2_mode);
++      @(negedge clk);
++    end
++    repeat (5) @(negedge clk);
++    if (dones != ncmd || ac[0] != apop[0] || ac[1] != apop[1] ||
++        bc[0] != bpop[0] || bc[1] != bpop[1]) $fatal(1, "completion/read leak");
++    fd = $fopen({dir,"/got.hex"}, "w");
++    for (int t = 0; t < TW; t++) $fdisplay(fd,"%08x",tm[t]);
++    $fclose(fd);
++    $display("TRACE hash=%016h cycles=%0d",trace_hash,cycles);
++    $display("PASS P2=%0d commands=%0d writes=%0d",P2,ncmd,writes);
++    $finish;
++  end
++endmodule
+diff --git a/tests/test_mxu_p2.py b/tests/test_mxu_p2.py
+new file mode 100644
+index 00000000..68f85250
+--- /dev/null
++++ b/tests/test_mxu_p2.py
+@@ -0,0 +1,221 @@
++"""P2 on the existing four columns: entire TMEM uint32 vs unchanged ISA.
++
++Run with -s for cycle/stream counters. P2_LARGE=1 enables the three S4 shapes.
++P2_EVIDENCE retains commands, input snapshots, stdout and the cycle table.
++"""
++import hashlib
++import dataclasses
++import json
++import os
++from pathlib import Path
++import re
++import shutil
++import subprocess
++
++import numpy as np
++import pytest
++
++from opentpu import Config, isa as I, quant as Q
++from opentpu.isasim import Machine
++from opentpu import rtlsim
++
++ROOT = Path(__file__).resolve().parents[1]
++D, AB, TW = 128, 256, 65536
++
++
++@pytest.fixture(scope="session", params=[0] if os.getenv('P2_REFERENCE') else [0, 1])
++def p2_exe(request, tmp_path_factory):
++    assert shutil.which("verilator"), "Verilator is required (no skips)"
++    p2 = request.param
++    # Explicit -j 4: never use the library's default -j 0 on the shared machine.
++    rtlsim.VFLAGS = ["--binary", "--timing", "-j", os.getenv("P2_BUILD_JOBS", "4"), "-O1", "-CFLAGS", "-O1",
++                     "-Wno-fatal", "-Wno-WIDTHEXPAND", "-Wno-WIDTHTRUNC"]
++    sources = [ROOT / "rtl" / p for p in
++               ["vpu/otpu_fp.sv", "vpu/otpu_fpipe.sv", "top/otpu_pkg.sv",
++                "mxu/otpu_mxu.sv", "tech/generic/otpu_tech_dsp.sv",
++                "tech/generic/otpu_tech_ram.sv"]] + [ROOT / "tests/rtl/tb_mxu_p2.sv"]
++    if os.getenv('P2_REFERENCE'):
++        sources[3] = Path(os.environ['P2_REFERENCE'])
++        tb = tmp_path_factory.mktemp('reference') / 'tb_mxu_p2.sv'
++        text = sources[-1].read_text()
++        text = text.replace(', .P2(P2)', '')
++        text = re.sub(r'    \.a2_req.*?\.b2_rdata\(bd\[1\]\),\n', '', text, flags=re.S)
++        text = text.replace('dut.p2_mode', "1'b0")
++        text = text.replace('  always_comb begin', "  assign ar[1]=0; assign aa[1]=0; assign br[1]=0; assign ba[1]=0;\n  always_comb begin", 1)
++        tb.write_text(text)
++        sources[-1] = tb
++    return p2, rtlsim.build("tb_mxu_p2", sources, {"P2": p2})
++
++
++def _hex(path, words, width=8):
++    path.write_text("\n".join(f"{int(w):0{width}x}" for w in words) + "\n")
++
++
++def exercise(exe, tmp_path, *, n=17, kb=3, fmt="fp4", m=1, k0=0,
++             flags=None, lat=2, stall=0, mixed=False, pair=None, corners=False, mixed_formats=False):
++    p2, binary = exe
++    flags = flags or {}
++    pair = (fmt != "int8" and m <= 2) if pair is None else pair
++    seed = n + kb * 100 + m * 7
++    rng = np.random.default_rng(seed)
++    # Real QACT prepares ACT data and records. Sign changes keep equal Sa for PAIR,
++    # while distinct ACT rows catch accidental reads of ACT2/3 in P2 M1.
++    cfg = Config(S=1, D=D, MCOLS=4, ACT_BLOCKS=AB, TMEM_WORDS=max(TW,4*kb*D),
++                 DRAM_BYTES=1 << max(20, (n * kb * D + 2**20).bit_length()), PAIR=True)
++    x = rng.standard_normal((1,kb*D)).astype(np.float32)
++    sign = np.where(np.arange(kb*D)%2, -1, 1).astype(np.float32)
++    x = np.concatenate([x, -x, x*sign, -x*sign])
++    data, scales = Q.quantize_mxu(rng.standard_normal((n,(kb+k0)*D)).astype(np.float32),fmt,D)
++    # Streamed weight address is already at k0, the scale row retains its k0 field.
++    if corners:
++        values=np.array([0xbf400000,0,0x80000000,1,0x7fffff,0x800000,
++                         0x7f7fffff,0x7f800000,0x7fc00000],np.uint32)
++        scales[:,:4] = np.resize(values,n)[:,None].view(np.uint8)
++    if flags.get('rsc'): scales = scales[:,:4].copy()
++    data = data[:, k0*(D if fmt == "int8" else D//2):]
++    rs = ((data.shape[1]+D-1)//D)*D + D
++    srs = scales.shape[1] + (16 if fmt == "nvfp4" else 8 if fmt != "int8" else 4)
++    wa = max(1 << 16, ((x.nbytes + D-1)//D)*D)
++    assert x.nbytes <= wa
++    sa = ((wa+n*rs+127)//128)*128 + 128
++    nb = 1 << max(20,(sa+n*srs+128).bit_length())
++    cfg = dataclasses.replace(cfg,DRAM_BYTES=nb)
++    dram = np.zeros(nb,np.uint8)
++    for row in range(n):
++        dram[wa+row*rs:wa+row*rs+data.shape[1]] = data[row]
++        dram[sa+row*srs:sa+row*srs+scales.shape[1]] = scales[row]
++    dram[:x.nbytes] = x.view(np.uint8).reshape(-1)
++    init = Machine(cfg,[[I.ld(0,0,x.size),I.qact(0,4,1,kb,kb*D),I.halt()]],[dram]).run().slices[0]
++    init.tmem = np.zeros(TW,np.uint32)
++    init.cfg = dataclasses.replace(cfg,TMEM_WORDS=TW)
++    init.tmem[:] = rng.standard_normal(TW).astype(np.float32).view(np.uint32)
++    out, alpha = 32768, 20480
++    if out + (m-1)*(n+8) + n > TW:
++        out = 8192
++    assert out + (m-1)*(n+8) + n <= TW
++    init.tmem[alpha] = np.float32(-1.5).view(np.uint32)
++    cmd = I.mm(wa,sa,out,n,kb,rs,n+8,m,1,srs,wf=Q.mxu_wf(fmt),pair=pair,k0=k0,**flags)
++    cmds = [cmd]
++    if mixed:
++        # All commands share snapshots, execute back-to-back without resetting FIFOs.
++        cmds += [I.mm(wa,sa,out,n,kb,rs,n+8,mm,1,srs,wf=Q.mxu_wf(fmt),pair=pp,k0=k0,
++                      acc=True) for mm,pp in [(4,False),(1,pair),(2,pair),(1,pair)]]
++    if mixed_formats:
++        cmds += [I.mm(wa,sa,out,n,kb,rs,n+8,1,1,srs,wf=I.W8,acc=True),
++                 dataclasses.replace(cmd,flags=cmd.flags|I.F_ACC)]
++    if 'ascale' in flags:
++        # ASCALE shares one alpha; the second synthetic result slot must not read alpha+1.
++        init.tmem[flags['ascale']] = np.float32(-1.5).view(np.uint32)
++    tmp_path.mkdir(parents=True,exist_ok=True)
++    dram.tofile(tmp_path / 'dram.bin')
++    _hex(tmp_path/'tmem.hex',init.tmem)
++    blocks=init.act.reshape(4,AB,D).view(np.uint8)
++    _hex(tmp_path/'act.hex',(int.from_bytes(a.tobytes(),'little') for a in blocks.reshape(-1,D)),D*2)
++    records=(init.ascale.view(np.uint32).astype(np.uint64) |
++             (init.adoff.astype(np.uint64) << np.arange(32,64,8,dtype=np.uint64)).sum(-1))
++    _hex(tmp_path/'scale.hex',records.reshape(-1),16)
++    _hex(tmp_path/'cmd.hex',((I.MM << 232) | (c.flags << 224) |
++                            sum(int(w) << (32*(6-j)) for j,w in enumerate(c.w)) for c in cmds),60)
++    initial_tmem = init.tmem.copy()
++    for c in cmds:
++        init._mm(c)
++    result = rtlsim.run_sim([binary,f'+dir={tmp_path}',f'+nb={nb}',f'+lat={lat}',
++                             f'+stall={stall}',f'+ncmd={len(cmds)}'],timeout=300)
++    stdout=result.stdout+result.stderr
++    (tmp_path/'run.log').write_text(stdout)
++    assert result.returncode == 0 and 'PASS' in stdout, stdout[-6000:]
++    got = np.array([int(x,16) for x in (tmp_path/'got.hex').read_text().split()],np.uint32)
++    bad = np.flatnonzero(got != init.tmem)
++    assert not len(bad), f'{len(bad)} TMEM mismatches: '+str([(int(i),hex(int(got[i])),hex(int(init.tmem[i]))) for i in bad[:8]])+'\n'+stdout
++    lines=[dict(zip(['cmd','cycles','a0','b0','a1','b1','writes','mode'],map(int,r)))
++           for r in re.findall(r'RESULT cmd=(\d+) cycles=(\d+) a0=(\d+) b0=(\d+) a1=(\d+) b1=(\d+) writes=(\d+) mode=(\d+)',stdout)]
++    assert len(lines) == len(cmds)
++    adv=(kb+1)//2 if pair else kb if fmt == 'int8' else (kb+1)//2
++    for i,line in enumerate(lines):
++        prev=lines[i-1] if i else dict(b0=0,b1=0,writes=0)
++        c=cmds[i]
++        wf = (c.flags >> I.WF_SHIFT) & 3
++        adv = kb if wf == I.W8 else (kb+1)//2
++        accelerated=p2 and ((c.w[5]>>16)&255)==1 and not c.flags&I.F_RMAX and not(c.flags&I.F_RSC and not c.flags&I.F_UNIT) and (wf==I.W8 or (wf==I.W4F and c.flags&I.F_PAIR)) and n>=2
++        assert line['mode'] == accelerated
++        assert line['b0']-prev['b0'] == ((n//2) if accelerated else n)*adv
++        expected_b1 = (n-n//2)*adv if accelerated else 0
++        assert line['b1']-prev['b1'] == expected_b1
++        rows = (c.w[5] >> 16) & 255
++        assert line['writes']-prev['writes'] == n*rows + (rows if c.flags & I.F_RMAX else 0)
++    record=dict(n=n,k=kb*D,fmt=fmt,m=m,k0=k0,flags=flags,lat=lat,stall=stall,p2=p2,
++                results=lines,words_checked=TW,
++                boundary_trace=re.search(r'TRACE hash=(\w+) cycles=(\d+)',stdout).groups(),mixed=mixed,corners=corners,mixed_formats=mixed_formats,
++                input_sha256=hashlib.sha256(dram.tobytes()+initial_tmem.tobytes()+
++                                            blocks.tobytes()+records.tobytes()).hexdigest(),
++                output_sha256=hashlib.sha256(got.tobytes()).hexdigest())
++    print(json.dumps(record))
++    if os.environ.get('P2_EVIDENCE'):
++        target=Path(os.environ['P2_EVIDENCE']); target.mkdir(parents=True,exist_ok=True)
++        with (target/('reference_cycles.jsonl' if os.getenv('P2_REFERENCE') else 'cycles.jsonl')).open('a') as f: f.write(json.dumps(record)+'\n')
++    return record
++
++
++@pytest.mark.parametrize('fmt', ['fp4','int8'])
++@pytest.mark.parametrize('n,kb', [(1,1),(2,1),(3,3),(17,5),(16,32),(9,255)])
++def test_p2_shapes(p2_exe,tmp_path,fmt,n,kb):
++    exercise(p2_exe,tmp_path,n=n,kb=kb,fmt=fmt)
++
++
++@pytest.mark.parametrize('fmt', ['fp4','int8'])
++@pytest.mark.parametrize('m', [2,4])
++def test_p2_legacy(p2_exe,tmp_path,fmt,m):
++    exercise(p2_exe,tmp_path,fmt=fmt,m=m)
++
++
++@pytest.mark.parametrize('fmt', ['fp4','int8'])
++@pytest.mark.parametrize('flag', ['acc','ascale','unit','rmax'])
++def test_p2_epilogue(p2_exe,tmp_path,fmt,flag):
++    flags={'acc':True,'unit':True,'ascale':20480} if flag=='ascale' else {flag:True}
++    exercise(p2_exe,tmp_path,fmt=fmt,flags=flags,k0=2)
++
++
++@pytest.mark.parametrize('fmt', ['fp4','int8'])
++@pytest.mark.parametrize('lat,stall', [(40,20),(80,40),(150,20),(200,40)])
++def test_p2_switches(p2_exe,tmp_path,fmt,lat,stall):
++    exercise(p2_exe,tmp_path,fmt=fmt,lat=lat,stall=stall,mixed=True)
++
++
++@pytest.mark.parametrize('fmt', ['int4','nvfp4'])
++def test_other_formats_fallback(p2_exe,tmp_path,fmt):
++    exercise(p2_exe,tmp_path,fmt=fmt,k0=2)
++
++
++def test_p2_large(p2_exe,tmp_path):
++    # Opt in without skipped tests: default runs the same path on a small shape.
++    shapes=[(4096,32),(12288,32),(4096,96)] if os.getenv('P2_LARGE') else [(64,8)]
++    for fmt in ['fp4','int8']:
++        for n,kb in shapes:
++            exercise(p2_exe,tmp_path/f'{fmt}_{n}_{kb}',fmt=fmt,n=n,kb=kb)
++
++
++@pytest.mark.parametrize('fmt', ['fp4','int8'])
++def test_p2_rsc_fallback(p2_exe,tmp_path,fmt):
++    exercise(p2_exe,tmp_path,fmt=fmt,flags={'rsc':True})
++
++
++@pytest.mark.parametrize('fmt', ['fp4','int8'])
++def test_p2_special_sw(p2_exe,tmp_path,fmt):
++    exercise(p2_exe,tmp_path,fmt=fmt,corners=True)
++
++
++@pytest.mark.parametrize('fmt', ['fp4','int8'])
++def test_p2_full_fifo_latency(p2_exe,tmp_path,fmt):
++    exercise(p2_exe,tmp_path,fmt=fmt,n=3,kb=255,lat=200,stall=40)
++
++
++def test_p2_format_switch(p2_exe,tmp_path):
++    exercise(p2_exe,tmp_path,fmt='fp4',mixed_formats=True,lat=80,stall=40)
++
++
++@pytest.mark.parametrize('m', [2,4])
++def test_p2_large_legacy(p2_exe,tmp_path,m):
++    shapes=[(4096,32),(12288,32),(4096,96)] if os.getenv('P2_LARGE') else [(64,8)]
++    for fmt in ['fp4','int8']:
++        for n,kb in shapes:
++            exercise(p2_exe,tmp_path/f'{fmt}_{m}_{n}_{kb}',fmt=fmt,m=m,n=n,kb=kb)
+

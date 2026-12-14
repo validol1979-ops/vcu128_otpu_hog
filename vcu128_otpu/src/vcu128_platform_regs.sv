@@ -1,6 +1,6 @@
 // VCU128 platform registers (window 0x40000, doc/design.md): HBM, 40G link, QSFP1.
 //
-// AXI4-Lite slave in clk (core_clk), one transaction at a time (vcu128_axil_xbar).
+// AXI4-Lite slave in clk (core_clk), one transaction at a time.
 // Status inputs are asynchronous unless named *_s (already in clk): each bit goes
 // through a two-flop synchronizer (quasi-static values; counters are sampled values
 // and may be read mid-change only in their low bits' gray-free sense — they are
@@ -105,12 +105,19 @@ module vcu128_platform_regs (
     localparam logic [31:0] ID = 32'h56313238;   // "V128"
 
     localparam int NS = 1 + 1 + 2 + 2 + 7 + 7 + 8 + 1 + 1 + 1 + 1 + 4 + 4;
+`ifdef OTPU_XILINX_XPM
+    wire [NS-1:0] s2;
+    xpm_cdc_array_single #(.WIDTH(NS), .DEST_SYNC_FF(2), .SRC_INPUT_REG(0), .INIT_SYNC_FF(0)) u_status (
+        .src_clk(1'b0), .src_in({core_locked, uclk_locked, hbm_calib, hbm_cattrip, hbm_temp0, hbm_temp1, hbm_err,
+               qsfp_present_n, qsfp_int_n, eth_aligned, eth_hi_ber, gt_powergood, eth_block_lock}), .dest_clk(clk), .dest_out(s2));
+`else
     (* ASYNC_REG = "TRUE" *) logic [NS-1:0] s1, s2;
     always_ff @(posedge clk) begin
         s1 <= {core_locked, uclk_locked, hbm_calib, hbm_cattrip, hbm_temp0, hbm_temp1, hbm_err,
                qsfp_present_n, qsfp_int_n, eth_aligned, eth_hi_ber, gt_powergood, eth_block_lock};
         s2 <= s1;
     end
+`endif
     logic        c_core_locked, c_uclk_locked, c_qsfp_present_n, c_qsfp_int_n, c_aligned, c_hi_ber;
     logic [1:0]  c_calib, c_cattrip;
     logic [6:0]  c_temp0, c_temp1;

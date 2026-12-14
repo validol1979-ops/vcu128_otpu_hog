@@ -1,13 +1,3 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: validol1979-ops <225744605+validol1979-ops@users.noreply.github.com>
-Date: Fri, 23 Oct 2026 11:32:57 +0300
-Subject: [PATCH 05/12] gemma4: ple_S for a PLE record's blocks (was S, easily
- taken for the slice count)
-
-Descriptor field m.S / ns.S -> ple_S, _ple_records(..., S, ...) -> ple_S and its worker job; no behaviour
-change. Groundwork for Gemma 4 on several slices (cfg.S). tests/test_gemma4.py: 38 passed, 4 skipped
-(3 --runslow, 1 no gemma-4-E2B-it). Codex gpt-6-luna (low), reviewed.
-
 diff --git a/opentpu/llm/gemma4.py b/opentpu/llm/gemma4.py
 index b2bbaa42..14798241 100644
 --- a/opentpu/llm/gemma4.py
@@ -80,3 +70,4 @@ index b2bbaa42..14798241 100644
              b.unscratch(rd)
              b.unscratch(rs)
          del oh
+

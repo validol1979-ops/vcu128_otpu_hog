@@ -15,8 +15,9 @@ from cocotb_tools.runner import get_runner
 SIM = Path(__file__).resolve().parent
 SRC = SIM.parents[1] / "src"
 HBM = SRC / "hbm/otpu_hbm_port.sv"
+AFIFO = SRC / "otpu-fesens/rtl/shell/otpu_afifo.sv"
 SHELL = SRC / "otpu-fesens/rtl/shell"
-OUT = SIM / "out"
+OUT = Path(os.environ.get("HBM_OUT_DIR", SIM / "out"))
 N = os.environ.get("HBM_N", "20000")
 SEED = os.environ.get("SEED", "1")
 
@@ -50,8 +51,46 @@ CONFIGS = {
     "p2ns4": dict(params={"NS": 4, "PCB": 2, "CH_BASE": "33'h1C0000000", "PC_GRAN": 3},
                   env=dict(HBM_CH_BASE="0x1C0000000", HBM_PC_GRAN="3", HBM_PC_XOR="1", HBM_NS="4",
                            HBM_PCB="2")),
+    # AXI_FAST: AXI-сторона в aclk 450 МГц (2222 пс), uclk 225 (4444 пс); fodd -- несвязанная фаза
+    "fast2": dict(params={"NS": 2, "AXI_FAST": 1},
+                  env=dict(HBM_CH_BASE="0", HBM_PC_GRAN="0", HBM_PC_XOR="1", HBM_NS="2", HBM_FAST="1")),
+    "fsmall2": dict(params={"NS": 2, "AXI_FAST": 1, "CH_BASE": "33'h180000000", "PC_GRAN": 2,
+                            "RD": 8, "WD": 4, "WQ": 4, "AQ": 2},
+                    env=dict(HBM_CH_BASE="0x180000000", HBM_PC_GRAN="2", HBM_PC_XOR="1",
+                             HBM_NS="2", HBM_FAST="1")),
+    "fp2": dict(params={"NS": 2, "PCB": 2, "AXI_FAST": 1, "CH_BASE": "33'h0C0000000", "RD": 128,
+                        "TWO_RETURN": 1, "RETURN_BRAM": 1},
+                env=dict(HBM_CH_BASE="0xC0000000", HBM_PC_GRAN="0", HBM_PC_XOR="1", HBM_NS="2",
+                         HBM_PCB="2", HBM_FAST="1", HBM_TWO_RETURN="1")),
+    # P2-раскладка сборки: RAM слотов в URAM, aclk = 2 x uclk с совпадающими фронтами
+    "fp2u": dict(params={"NS": 2, "PCB": 2, "AXI_FAST": 1, "CH_BASE": "33'h0C0000000", "RD": 128,
+                         "TWO_RETURN": 1, "RETURN_URAM_MASK": "4'hF", "WD": 64, "WQ": 16},
+                 env=dict(HBM_CH_BASE="0xC0000000", HBM_PC_GRAN="0", HBM_PC_XOR="1", HBM_NS="2",
+                          HBM_PCB="2", HBM_FAST="1", HBM_TWO_RETURN="1")),
+    # копия аппаратной конфигурации otpu1g_s4 (hog.conf HBM_LOCAL_AXI_RESET/HBM_WQ_SKID/
+    # HBM_W_OUTPUT_FIFO = 1): без неё ветки g_local_reset/g_skid/g_w_output в регрессе не исполняются
+    "fp2u_s4": dict(params={"NS": 2, "PCB": 2, "AXI_FAST": 1, "LOCAL_AXI_RESET": 1, "WQ_SKID": 1,
+                            "W_OUTPUT_FIFO": 1, "CH_BASE": "33'h0C0000000", "RD": 128,
+                            "TWO_RETURN": 1, "RETURN_URAM_MASK": "4'hF", "WD": 64, "WQ": 16},
+                    env=dict(HBM_CH_BASE="0xC0000000", HBM_PC_GRAN="0", HBM_PC_XOR="1", HBM_NS="2",
+                             HBM_PCB="2", HBM_FAST="1", HBM_TWO_RETURN="1")),
+    # LANES: линия c_* на AXI-порт (4 на канал при NS 2), без и с AXI_FAST (URAM, 2:1)
+    "lanes2": dict(params={"NS": 2, "LANES": 1},
+                   env=dict(HBM_CH_BASE="0", HBM_PC_GRAN="0", HBM_PC_XOR="1", HBM_NS="2",
+                            HBM_LANES="1")),
+    "fl4u": dict(params={"NS": 2, "PCB": 2, "AXI_FAST": 1, "LANES": 1, "CH_BASE": "33'h0C0000000",
+                         "RD": 128, "RETURN_URAM_MASK": "4'hF", "WD": 64, "WQ": 16},
+                 env=dict(HBM_CH_BASE="0xC0000000", HBM_PC_GRAN="0", HBM_PC_XOR="1", HBM_NS="2",
+                          HBM_PCB="2", HBM_FAST="1", HBM_LANES="1")),
+    "fodd": dict(params={"NS": 2, "PCB": 2, "AXI_FAST": 1, "CH_BASE": "33'h0C0000000", "RD": 64,
+                         "WD": 64, "WQ": 16, "AQ": 8},
+                 env=dict(HBM_CH_BASE="0xC0000000", HBM_PC_GRAN="0", HBM_PC_XOR="1", HBM_NS="2",
+                          HBM_PCB="2", HBM_FAST="1", HBM_APS="2302")),
 }
 VFLAGS = ["-Wno-fatal", "-Wno-lint", "-Wno-style", "-O3"]
+if ip_models := os.getenv("OTPU_VIVADO_FILELIST"):
+    VFLAGS += ["-DOTPU_VIVADO_MODELS", "-f", str(Path(ip_models).resolve()), "--timing", "--no-public-flat-rw", "--public-depth", "1"]
+
 
 
 def build(name, sources, top, params):
@@ -88,7 +127,7 @@ def runners():
 
 def get(runners, name):
     if name not in runners:
-        runners[name] = build(name, [HBM], "otpu_hbm_port", CONFIGS[name]["params"])
+        runners[name] = build(name, [HBM, AFIFO], "otpu_hbm_port", CONFIGS[name]["params"])
     return runners[name]
 
 
@@ -102,7 +141,20 @@ UNIT = [("base", c) for c in ("random_traffic", "hazard_pairs", "resp_errors", "
                                                               "resp_errors", "stream_read")] + \
        [("p2ns2", c) for c in ("random_traffic", "hazard_pairs", "resp_errors", "stream_read",
                                "stream_write", "stream_mixed", "stream_read_lat100")] + \
-       [("p2ns4", c) for c in ("random_traffic", "hazard_pairs", "resp_errors", "stream_read")]
+       [("p2ns4", c) for c in ("random_traffic", "hazard_pairs", "resp_errors", "stream_read")] + \
+       [(k, c) for k in ("fast2", "fp2", "fp2u") for c in ("random_traffic", "hazard_pairs",
+                                                   "resp_errors", "resp_errors_halves",
+                                                   "stream_read", "stream_write",
+                                                   "stream_mixed", "stream_read_lat100")] + \
+       [("fp2u_s4", c) for c in ("random_traffic", "hazard_pairs", "resp_errors",
+                                 "resp_errors_halves", "stream_read",
+                                 "stream_write", "stream_mixed", "stream_read_lat100",
+                                 "reset_full_queues")] + \
+       [(k, c) for k in ("lanes2", "fl4u") for c in ("random_traffic", "hazard_pairs",
+                                                     "resp_errors", "stream_read", "stream_write",
+                                                     "stream_mixed", "stream_read_lat100")] + \
+       [(k, c) for k in ("fsmall2", "fodd") for c in ("random_traffic", "hazard_pairs",
+                                                      "resp_errors", "stream_read")]
 
 
 @pytest.mark.parametrize("cfg,case", UNIT)
@@ -116,13 +168,13 @@ MUTANTS = {
     # голова не ждёт ничего
     "nodep": [("assign h_go  = h_v && h_ok &&", "assign h_go  = h_v &&")],
     # запись не ждёт чтений того же beat (нет WAR)
-    "nowar": [("a_rdep <= c_cmd_we[p] ? ((c_rm & ~r_fr) | (eq_c ? al_rv : '0)) : '0;",
+    "nowar": [("a_rdep <= c_cmd_we[ci] ? ((c_rm & ~r_fr) | (eq_c ? al_rv : '0)) : '0;",
                "a_rdep <= '0;"),
               ("((eq_a && a_we) ? al_rv : '0)", "'0"),
               ("!(eq_a && (al_w || (al_r && a_we)))", "!(eq_a && al_w)")],
     # чтение не ждёт записей того же beat (нет RAW; WAW остаётся)
     "noraw": [("a_wdep <= (c_wm & ~w_fr) | (eq_c ? al_wv : '0);",
-               "a_wdep <= c_cmd_we[p] ? ((c_wm & ~w_fr) | (eq_c ? al_wv : '0)) : '0;"),
+               "a_wdep <= c_cmd_we[ci] ? ((c_wm & ~w_fr) | (eq_c ? al_wv : '0)) : '0;"),
               ("(eq_a ? al_wv : '0)", "((eq_a && a_we) ? al_wv : '0)"),
               ("!(eq_a && (al_w || (al_r && a_we)))", "!(eq_a && a_we && (al_w || al_r))")],
 }
@@ -137,7 +189,7 @@ def test_mutant(runners, mut):
         src = src.replace(x, y)
     path = OUT / f"otpu_hbm_port_{mut}.sv"
     path.write_text(src)
-    r = build(f"mutant_{mut}", [path], "otpu_hbm_port", {})
+    r = build(f"mutant_{mut}", [path, AFIFO], "otpu_hbm_port", {})
     fails, log = run(r, "otpu_hbm_port", "cocotb_hbm_port", "random_traffic", f"mutant_{mut}",
                      {**CONFIGS["base"]["env"], "HBM_N": "4000"})
     assert fails == ["random_traffic"], f"мутант не пойман: {log}"

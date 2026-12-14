@@ -1,0 +1,122 @@
+diff --git a/rtl/shell/otpu_mem_ch.sv b/rtl/shell/otpu_mem_ch.sv
+index f47545e..78e9ee2 100644
+--- a/rtl/shell/otpu_mem_ch.sv
++++ b/rtl/shell/otpu_mem_ch.sv
+@@ -945,17 +945,16 @@ module otpu_mem_ch_p2 #(
+   logic          xr_wv, xr_wr, xr_rv, xr_rr;  logic [511:0]  xr_wd, xr_rd;
+   logic [AOW-1:0] ar_used;
+   logic [XOW-1:0] xr_used;
+-  logic [5:0] unused_aq, unused_ad;
+-  logic [$clog2(XQD):0] unused_xq, unused_xd, xq_used;
++  logic [$clog2(XQD):0] xq_used;
+   logic [$clog2(ARD)-1:0] ar_slot;         // the read-data FIFOs' slots (out-of-order writes)
+   logic [$clog2(XRD)-1:0] xr_slot;
+   logic ar_cmt, xr_cmt;
+ 
+-  otpu_afifo #(.W(QW), .DEPTH(32)) u_aq (.wclk(clk), .wrst(a_hs2), .wvalid(aq_wv), .wready(aq_wr),
+-    .wdata(aq_wd), .wslot('0), .wcommit(), .wused(unused_aq), .rclk(uclk), .rrst(a_hold),
++  otpu_p2_request_fifo #(.W(QW), .DEPTH(32)) u_aq (.wclk(clk), .wrst(a_hs2), .wvalid(aq_wv), .wready(aq_wr),
++    .wdata(aq_wd), .rclk(uclk), .rrst(a_hold),
+     .rvalid(aq_rv), .rready(aq_rr), .rdata(aq_rd), .rused());
+-  otpu_afifo #(.W(DW), .DEPTH(32), .BRAM(PAYLOAD_BRAM)) u_ad (.wclk(clk), .wrst(a_hs2), .wvalid(ad_wv), .wready(ad_wr),
+-    .wdata(ad_wd), .wslot('0), .wcommit(), .wused(unused_ad), .rclk(uclk), .rrst(a_hold),
++  otpu_p2_request_fifo #(.W(DW), .DEPTH(32), .BRAM(PAYLOAD_BRAM)) u_ad (.wclk(clk), .wrst(a_hs2), .wvalid(ad_wv), .wready(ad_wr),
++    .wdata(ad_wd), .rclk(uclk), .rrst(a_hold),
+     .rvalid(ad_rv), .rready(ad_rr), .rdata(ad_rd), .rused());
+   // the read data, written out of order at each read's slot (the two ports return independently)
+   logic [1:0] ret_a, ret_x, ret_a2;
+@@ -964,9 +963,9 @@ module otpu_mem_ch_p2 #(
+   logic [AOW-1:0] a2_used;
+   logic [1:0] last2;
+   logic tp2, a2_want, legacy_want;
+-  otpu_afifo #(.W(25),.DEPTH(32)) u_a2q (
++  otpu_p2_request_fifo #(.W(25),.DEPTH(32)) u_a2q (
+     .wclk(clk),.wrst(a_hs2),.wvalid(n2_cvalid && n2_cready),.wready(a2_wr),
+-    .wdata(n2_caddr),.wslot('0),.wcommit(),.wused(),.rclk(uclk),.rrst(a_hold),
++    .wdata(n2_caddr),.rclk(uclk),.rrst(a_hold),
+     .rvalid(a2_rv),.rready(a2_go),.rdata(a2_addr),.rused());
+   assign n2_cready = !a_crst && a2_wr;
+   otpu_mem_return #(.DEPTH(ARD),.BRAM(PAYLOAD_BRAM)) u_ar (
+@@ -984,11 +983,11 @@ module otpu_mem_ch_p2 #(
+     n2_rdata <= a2_rdata;
+   end
+   // the XDMA side's write enables start from flip-flops (RWR: a registered wready)
+-  otpu_afifo #(.W(QW), .DEPTH(XQD), .RWR(1'b1)) u_xq (.wclk(xclk), .wrst(x_hs2), .wvalid(xq_wv),
+-    .wready(xq_wr), .wdata(xq_wd), .wslot('0), .wcommit(), .wused(unused_xq), .rclk(uclk),
++  otpu_p2_request_fifo #(.W(QW), .DEPTH(XQD), .RWR(1'b1)) u_xq (.wclk(xclk), .wrst(x_hs2), .wvalid(xq_wv),
++    .wready(xq_wr), .wdata(xq_wd), .rclk(uclk),
+     .rrst(x_hold), .rvalid(xq_rv), .rready(xq_rr), .rdata(xq_rd), .rused(xq_used));
+-  otpu_afifo #(.W(DW), .DEPTH(XQD), .RWR(1'b1), .BRAM(PAYLOAD_BRAM)) u_xd (.wclk(xclk), .wrst(x_hs2), .wvalid(xd_wv),
+-    .wready(xd_wr), .wdata(xd_wd), .wslot('0), .wcommit(), .wused(unused_xd), .rclk(uclk),
++  otpu_p2_request_fifo #(.W(DW), .DEPTH(XQD), .RWR(1'b1), .BRAM(PAYLOAD_BRAM)) u_xd (.wclk(xclk), .wrst(x_hs2), .wvalid(xd_wv),
++    .wready(xd_wr), .wdata(xd_wd), .rclk(uclk),
+     .rrst(x_hold), .rvalid(xd_rv), .rready(xd_rr), .rdata(xd_rd), .rused());
+   otpu_mem_return #(.DEPTH(XRD),.BRAM(PAYLOAD_BRAM)) u_xr (
+     .wclk(uclk),.wrst(x_hold),.issue(x_rgo),.port_(tp),.ready(xr_wr),.used(xr_used),
+@@ -2292,3 +2291,65 @@ module otpu_mem_ret4 #(
+     end
+   end
+ endmodule
++
++// Ordered P2 requests accept a word only on ready/valid. The read count is
++// used solely to start a batch of host requests; return-bank credits are separate.
++module otpu_p2_request_fifo #(
++  parameter int W=32, DEPTH=32,
++  parameter bit BRAM=0, RWR=0
++) (
++  input logic wclk, wrst, wvalid,
++  input logic [W-1:0] wdata,
++  output logic wready,
++  input logic rclk, rrst, rready,
++  output logic rvalid,
++  output logic [W-1:0] rdata,
++  output logic [$clog2(DEPTH):0] rused
++);
++`ifdef OTPU_XILINX_XPM
++  if (DEPTH >= 16) begin : g_xpm
++    logic full, empty, wr_busy, rd_busy;
++    logic enqueue;
++    logic [W-1:0] fifo_data;
++    if (RWR) begin : g_input_skid
++      logic holding;
++      logic [W-1:0] held;
++      assign wready = !wrst && !wr_busy && !holding;
++      assign enqueue = !wrst && !wr_busy && !full && (holding || wvalid);
++      assign fifo_data = holding ? held : wdata;
++      always_ff @(posedge wclk) begin
++        if (wrst) holding <= 1'b0;
++        else if (holding && enqueue) holding <= 1'b0;
++        else if (wready && wvalid && full) begin
++          holding <= 1'b1;
++          held <= wdata;
++        end
++      end
++    end else begin : g_ready
++      assign wready = !wrst && !wr_busy && !full;
++      assign enqueue = wready && wvalid;
++      assign fifo_data = wdata;
++    end
++    assign rvalid = !rrst && !rd_busy && !empty;
++    xpm_fifo_async #(
++      .FIFO_MEMORY_TYPE(BRAM ? "block" : "distributed"),
++      .FIFO_WRITE_DEPTH(DEPTH), .READ_DATA_WIDTH(W), .WRITE_DATA_WIDTH(W),
++      .READ_MODE("fwft"), .FIFO_READ_LATENCY(0), .CDC_SYNC_STAGES(2),
++      .FULL_RESET_VALUE(1), .USE_ADV_FEATURES("0400"),
++      .RD_DATA_COUNT_WIDTH($clog2(DEPTH)+1), .PROG_FULL_THRESH(5), .PROG_EMPTY_THRESH(5)
++    ) u_fifo (
++      .rst(wrst), .wr_clk(wclk), .wr_en(enqueue), .din(fifo_data),
++      .full(full), .wr_rst_busy(wr_busy), .rd_clk(rclk),
++      .rd_en(rvalid && rready), .dout(rdata), .empty(empty),
++      .rd_rst_busy(rd_busy), .rd_data_count(rused),
++      .sleep(1'b0), .injectsbiterr(1'b0), .injectdbiterr(1'b0)
++    );
++  end else
++`endif
++  begin : g_rtl
++    otpu_afifo #(.W(W), .DEPTH(DEPTH), .BRAM(BRAM), .RWR(RWR)) u_fifo (
++      .wclk, .wrst, .wvalid, .wready, .wdata, .wslot('0), .wcommit(), .wused(),
++      .rclk, .rrst, .rvalid, .rready, .rdata, .rused
++    );
++  end
++endmodule
+

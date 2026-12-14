@@ -18,7 +18,7 @@ module vcu128_hbm #(
 ) (
     input  wire                   hbm_ref,     // HBM_REF_CLK_0/1 (100 MHz)
     input  wire                   aclk,
-    input  wire                   aresetn,
+    input  wire [1:0]             aresetn,     // one common reset per 16-port AXI switch
     input  wire                   pclk,        // APB (100 MHz = USER_APB_PCLK)
     input  wire                   presetn,
 """
@@ -37,7 +37,7 @@ PORTS = [("input ", "[32:0]  ", "awaddr"), ("input ", "[1:0]   ", "awburst"), ("
 def port(i):
     n = f"{i:02d}"
     return f"""        // h_*[{i}]: AXI_{n}
-        .AXI_{n}_ACLK         (aclk), .AXI_{n}_ARESET_N (aresetn),
+        .AXI_{n}_ACLK         (aclk), .AXI_{n}_ARESET_N (aresetn[{i // (NHP // 2)}]),
         .AXI_{n}_ARADDR       (h_araddr[{i}]), .AXI_{n}_ARBURST (h_arburst[{i}]), .AXI_{n}_ARID (h_arid[{i}]),
         .AXI_{n}_ARLEN        (h_arlen[{i}]),  .AXI_{n}_ARSIZE  (h_arsize[{i}]),  .AXI_{n}_ARVALID (h_arvalid[{i}]),
         .AXI_{n}_ARREADY      (h_arready[{i}]),

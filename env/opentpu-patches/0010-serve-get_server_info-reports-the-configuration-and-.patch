@@ -1,15 +1,3 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: validol1979-ops <225744605+validol1979-ops@users.noreply.github.com>
-Date: Fri, 23 Oct 2026 14:26:25 +0300
-Subject: [PATCH 10/12] serve: /get_server_info reports the configuration and
- the card (config, device)
-
-Server.stats (/get_server_info, /v1/stats) adds 'config' (chat.describe_config: slices, MXU, lanes,
-optional features, DRAM, hash) and, on a card, 'device' from Board.info at load (D, MCOLS, LANES,
-slices, DRAM per slice, channels, platform, core MHz, build id, sensor reading at load, register map),
-for a status page. An engine without a cfg adds nothing. tests/test_serve_api.py, test_serve_scheduler.py,
-test_serve_batching.py: 27 passed.
-
 diff --git a/opentpu/serve/api.py b/opentpu/serve/api.py
 index 03ce2c28..35ab956e 100644
 --- a/opentpu/serve/api.py
@@ -45,3 +33,4 @@ index 03ce2c28..35ab956e 100644
  
      def health(self) -> tuple[int, dict]:
          """/health's status and body. While the expert pool's read into the page cache runs
+

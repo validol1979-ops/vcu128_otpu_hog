@@ -1,0 +1,68 @@
+diff --git a/rtl/shell/otpu_board.sv b/rtl/shell/otpu_board.sv
+index 57df6f1e..417803a6 100644
+--- a/rtl/shell/otpu_board.sv
++++ b/rtl/shell/otpu_board.sv
+@@ -203,6 +203,9 @@ module otpu_board #(
+   logic [31:0] x_arg [S][8];
+   // the free-running counters' increments: every channel's beats, every slice's instructions
+   localparam int CW = $clog2(S * (MXU_P4 ? 8 : MXU_P2 ? 4 : 2) + 1), IW = $clog2(2 * S + 1);
++  // B read beats in flight a channel (otpu_native_dram RD): P2 256; P4 128, its channels' credits
++  // (otpu_mem_ch_p4 EXT_RET: 32 a master and lane, 4 lanes) allow no more, and RD is distributed RAM
++  localparam int NRD = MXU_P4 ? 128 : MXU_P2 ? 256 : 128;
+   logic [CW-1:0] dram_rd, dram_wr;
+   logic [IW-1:0] instr;
+   logic [31:0] arg [8];               // the run's arguments (ARG0..7: R8..R15 at the start)
+@@ -395,7 +398,7 @@ module otpu_board #(
+   assign q_rd_idle[0] = m_rd_idle && m2_rd_idle && &m34_rd_idle && !a_req && !a2_req && !(|a34_req) &&
+                         !(b_req && !b_we) && !b2_req && !(|b34_req) && !m_rv;
+   always_ff @(posedge clk) m_rv <= !x_srst[0] && (b_rvalid || b2_rvalid || |b34_rvalid);
+-  otpu_native_dram #(.D(D), .CHASH(CHASH), .RD(MXU_P2 ? 256 : 128)) u_mem (
++  otpu_native_dram #(.D(D), .CHASH(CHASH), .RD(NRD)) u_mem (
+     .clk, .rst(x_srst[0]), .a_flush(x_rst[0] || x_ld_start[0] || a_inval),
+     .a_rdy_x(a_rdy), .a_req_x(a_req), .a_we_x(a_we), .a_addr_x(a_addr), .a_wdata_x(a_wdata),
+         .a_be_x(a_be), .a_rvalid, .a_rdata,
+@@ -413,7 +416,7 @@ module otpu_board #(
+   assign dma_read_bytes[0]=b_bytes[1];
+ 
+   if(MXU_P2) begin:g_p2
+-    otpu_native_dram_p2 #(.D(D),.CHASH(CHASH),.RD(256)) u_mem2(
++    otpu_native_dram_p2 #(.D(D),.CHASH(CHASH),.RD(NRD)) u_mem2(
+       .clk,.rst(x_srst[0]),.a_flush(x_rst[0] || x_ld_start[0] || a_inval),.write_idle(m_wr_idle),
+       .a_req(a2_req),.a_addr(a2_addr),.a_rdy(a2_rdy),.a_rvalid(a2_rvalid),.a_rdata(a2_rdata),
+       .b_req(b2_req),.b_addr(b2_addr),.b_rdy(b2_rdy),.b_rvalid(b2_rvalid),.b_rdata(b2_rdata),
+@@ -428,7 +431,7 @@ module otpu_board #(
+   end
+   if(MXU_P4) begin:g_p4
+     for(genvar k=0;k<2;k++) begin:g_k
+-      otpu_native_dram_p2 #(.D(D),.CHASH(CHASH),.RD(256)) u_mem34(
++      otpu_native_dram_p2 #(.D(D),.CHASH(CHASH),.RD(NRD)) u_mem34(
+         .clk,.rst(x_srst[0]),.a_flush(x_rst[0] || x_ld_start[0] || a_inval),.write_idle(m_wr_idle),
+         .a_req(a34_req[k]),.a_addr(a34_addr[k]),.a_rdy(a34_rdy[k]),.a_rvalid(a34_rvalid[k]),.a_rdata(a34_rdata[k]),
+         .b_req(b34_req[k]),.b_addr(b34_addr[k]),.b_rdy(b34_rdy[k]),.b_rvalid(b34_rvalid[k]),.b_rdata(b34_rdata[k]),
+@@ -489,7 +492,7 @@ module otpu_board #(
+       .halted(q_halted[s]), .error(q_error[s]), .wait_to(q_wait_to[s]), .a_inval,
+       .icount(q_icount[s]), .pf, .dump(dump_i));
+ 
+-    otpu_native_dram #(.D(D), .CHASH(CHASH), .RD(MXU_P2 ? 256 : 128)) u_mem (
++    otpu_native_dram #(.D(D), .CHASH(CHASH), .RD(NRD)) u_mem (
+       .clk, .rst(x_srst[s]), .a_flush(x_rst[s] || x_ld_start[s] || a_inval),
+       .a_rdy_x(a_rdy), .a_req_x(a_req), .a_we_x(a_we), .a_addr_x(a_addr), .a_wdata_x(a_wdata),
+           .a_be_x(a_be), .a_rvalid, .a_rdata,
+@@ -505,7 +508,7 @@ module otpu_board #(
+   assign stream_bytes[s][0][0]=b_bytes[0];
+   assign dma_read_bytes[s]=b_bytes[1];
+   if(MXU_P2) begin:g_p2
+-    otpu_native_dram_p2 #(.D(D),.CHASH(CHASH),.RD(256)) u_mem2(
++    otpu_native_dram_p2 #(.D(D),.CHASH(CHASH),.RD(NRD)) u_mem2(
+       .clk,.rst(x_srst[s]),.a_flush(x_rst[s] || x_ld_start[s] || a_inval),.write_idle(m_wr_idle),
+       .a_req(a2_req),.a_addr(a2_addr),.a_rdy(a2_rdy),.a_rvalid(a2_rvalid),.a_rdata(a2_rdata),
+       .b_req(b2_req),.b_addr(b2_addr),.b_rdy(b2_rdy),.b_rvalid(b2_rvalid),.b_rdata(b2_rdata),
+@@ -520,7 +523,7 @@ module otpu_board #(
+   end
+   if(MXU_P4) begin:g_p4
+     for(genvar k=0;k<2;k++) begin:g_k
+-      otpu_native_dram_p2 #(.D(D),.CHASH(CHASH),.RD(256)) u_mem34(
++      otpu_native_dram_p2 #(.D(D),.CHASH(CHASH),.RD(NRD)) u_mem34(
+         .clk,.rst(x_srst[s]),.a_flush(x_rst[s] || x_ld_start[s] || a_inval),.write_idle(m_wr_idle),
+         .a_req(a34_req[k]),.a_addr(a34_addr[k]),.a_rdy(a34_rdy[k]),.a_rvalid(a34_rvalid[k]),.a_rdata(a34_rdata[k]),
+         .b_req(b34_req[k]),.b_addr(b34_addr[k]),.b_rdy(b34_rdy[k]),.b_rvalid(b34_rvalid[k]),.b_rdata(b34_rdata[k]),

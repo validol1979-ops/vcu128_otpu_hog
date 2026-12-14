@@ -9,7 +9,7 @@ module vcu128_hbm #(
 ) (
     input  wire                   hbm_ref,     // HBM_REF_CLK_0/1 (100 MHz)
     input  wire                   aclk,
-    input  wire                   aresetn,
+    input  wire [1:0]             aresetn,     // one common reset per 16-port AXI switch
     input  wire                   pclk,        // APB (100 MHz = USER_APB_PCLK)
     input  wire                   presetn,
     input  wire [NHP-1:0][32:0]  h_awaddr,
@@ -51,7 +51,7 @@ module vcu128_hbm #(
         .HBM_REF_CLK_0       (hbm_ref),
         .HBM_REF_CLK_1       (hbm_ref),
         // h_*[0]: AXI_00
-        .AXI_00_ACLK         (aclk), .AXI_00_ARESET_N (aresetn),
+        .AXI_00_ACLK         (aclk), .AXI_00_ARESET_N (aresetn[0]),
         .AXI_00_ARADDR       (h_araddr[0]), .AXI_00_ARBURST (h_arburst[0]), .AXI_00_ARID (h_arid[0]),
         .AXI_00_ARLEN        (h_arlen[0]),  .AXI_00_ARSIZE  (h_arsize[0]),  .AXI_00_ARVALID (h_arvalid[0]),
         .AXI_00_ARREADY      (h_arready[0]),
@@ -66,7 +66,7 @@ module vcu128_hbm #(
         .AXI_00_BREADY       (h_bready[0]), .AXI_00_BID     (h_bid[0]),     .AXI_00_BRESP (h_bresp[0]),
         .AXI_00_BVALID       (h_bvalid[0]),
         // h_*[1]: AXI_01
-        .AXI_01_ACLK         (aclk), .AXI_01_ARESET_N (aresetn),
+        .AXI_01_ACLK         (aclk), .AXI_01_ARESET_N (aresetn[0]),
         .AXI_01_ARADDR       (h_araddr[1]), .AXI_01_ARBURST (h_arburst[1]), .AXI_01_ARID (h_arid[1]),
         .AXI_01_ARLEN        (h_arlen[1]),  .AXI_01_ARSIZE  (h_arsize[1]),  .AXI_01_ARVALID (h_arvalid[1]),
         .AXI_01_ARREADY      (h_arready[1]),
@@ -81,7 +81,7 @@ module vcu128_hbm #(
         .AXI_01_BREADY       (h_bready[1]), .AXI_01_BID     (h_bid[1]),     .AXI_01_BRESP (h_bresp[1]),
         .AXI_01_BVALID       (h_bvalid[1]),
         // h_*[2]: AXI_02
-        .AXI_02_ACLK         (aclk), .AXI_02_ARESET_N (aresetn),
+        .AXI_02_ACLK         (aclk), .AXI_02_ARESET_N (aresetn[0]),
         .AXI_02_ARADDR       (h_araddr[2]), .AXI_02_ARBURST (h_arburst[2]), .AXI_02_ARID (h_arid[2]),
         .AXI_02_ARLEN        (h_arlen[2]),  .AXI_02_ARSIZE  (h_arsize[2]),  .AXI_02_ARVALID (h_arvalid[2]),
         .AXI_02_ARREADY      (h_arready[2]),
@@ -96,7 +96,7 @@ module vcu128_hbm #(
         .AXI_02_BREADY       (h_bready[2]), .AXI_02_BID     (h_bid[2]),     .AXI_02_BRESP (h_bresp[2]),
         .AXI_02_BVALID       (h_bvalid[2]),
         // h_*[3]: AXI_03
-        .AXI_03_ACLK         (aclk), .AXI_03_ARESET_N (aresetn),
+        .AXI_03_ACLK         (aclk), .AXI_03_ARESET_N (aresetn[0]),
         .AXI_03_ARADDR       (h_araddr[3]), .AXI_03_ARBURST (h_arburst[3]), .AXI_03_ARID (h_arid[3]),
         .AXI_03_ARLEN        (h_arlen[3]),  .AXI_03_ARSIZE  (h_arsize[3]),  .AXI_03_ARVALID (h_arvalid[3]),
         .AXI_03_ARREADY      (h_arready[3]),
@@ -111,7 +111,7 @@ module vcu128_hbm #(
         .AXI_03_BREADY       (h_bready[3]), .AXI_03_BID     (h_bid[3]),     .AXI_03_BRESP (h_bresp[3]),
         .AXI_03_BVALID       (h_bvalid[3]),
         // h_*[4]: AXI_04
-        .AXI_04_ACLK         (aclk), .AXI_04_ARESET_N (aresetn),
+        .AXI_04_ACLK         (aclk), .AXI_04_ARESET_N (aresetn[0]),
         .AXI_04_ARADDR       (h_araddr[4]), .AXI_04_ARBURST (h_arburst[4]), .AXI_04_ARID (h_arid[4]),
         .AXI_04_ARLEN        (h_arlen[4]),  .AXI_04_ARSIZE  (h_arsize[4]),  .AXI_04_ARVALID (h_arvalid[4]),
         .AXI_04_ARREADY      (h_arready[4]),
@@ -126,7 +126,7 @@ module vcu128_hbm #(
         .AXI_04_BREADY       (h_bready[4]), .AXI_04_BID     (h_bid[4]),     .AXI_04_BRESP (h_bresp[4]),
         .AXI_04_BVALID       (h_bvalid[4]),
         // h_*[5]: AXI_05
-        .AXI_05_ACLK         (aclk), .AXI_05_ARESET_N (aresetn),
+        .AXI_05_ACLK         (aclk), .AXI_05_ARESET_N (aresetn[0]),
         .AXI_05_ARADDR       (h_araddr[5]), .AXI_05_ARBURST (h_arburst[5]), .AXI_05_ARID (h_arid[5]),
         .AXI_05_ARLEN        (h_arlen[5]),  .AXI_05_ARSIZE  (h_arsize[5]),  .AXI_05_ARVALID (h_arvalid[5]),
         .AXI_05_ARREADY      (h_arready[5]),
@@ -141,7 +141,7 @@ module vcu128_hbm #(
         .AXI_05_BREADY       (h_bready[5]), .AXI_05_BID     (h_bid[5]),     .AXI_05_BRESP (h_bresp[5]),
         .AXI_05_BVALID       (h_bvalid[5]),
         // h_*[6]: AXI_06
-        .AXI_06_ACLK         (aclk), .AXI_06_ARESET_N (aresetn),
+        .AXI_06_ACLK         (aclk), .AXI_06_ARESET_N (aresetn[0]),
         .AXI_06_ARADDR       (h_araddr[6]), .AXI_06_ARBURST (h_arburst[6]), .AXI_06_ARID (h_arid[6]),
         .AXI_06_ARLEN        (h_arlen[6]),  .AXI_06_ARSIZE  (h_arsize[6]),  .AXI_06_ARVALID (h_arvalid[6]),
         .AXI_06_ARREADY      (h_arready[6]),
@@ -156,7 +156,7 @@ module vcu128_hbm #(
         .AXI_06_BREADY       (h_bready[6]), .AXI_06_BID     (h_bid[6]),     .AXI_06_BRESP (h_bresp[6]),
         .AXI_06_BVALID       (h_bvalid[6]),
         // h_*[7]: AXI_07
-        .AXI_07_ACLK         (aclk), .AXI_07_ARESET_N (aresetn),
+        .AXI_07_ACLK         (aclk), .AXI_07_ARESET_N (aresetn[0]),
         .AXI_07_ARADDR       (h_araddr[7]), .AXI_07_ARBURST (h_arburst[7]), .AXI_07_ARID (h_arid[7]),
         .AXI_07_ARLEN        (h_arlen[7]),  .AXI_07_ARSIZE  (h_arsize[7]),  .AXI_07_ARVALID (h_arvalid[7]),
         .AXI_07_ARREADY      (h_arready[7]),
@@ -171,7 +171,7 @@ module vcu128_hbm #(
         .AXI_07_BREADY       (h_bready[7]), .AXI_07_BID     (h_bid[7]),     .AXI_07_BRESP (h_bresp[7]),
         .AXI_07_BVALID       (h_bvalid[7]),
         // h_*[8]: AXI_08
-        .AXI_08_ACLK         (aclk), .AXI_08_ARESET_N (aresetn),
+        .AXI_08_ACLK         (aclk), .AXI_08_ARESET_N (aresetn[0]),
         .AXI_08_ARADDR       (h_araddr[8]), .AXI_08_ARBURST (h_arburst[8]), .AXI_08_ARID (h_arid[8]),
         .AXI_08_ARLEN        (h_arlen[8]),  .AXI_08_ARSIZE  (h_arsize[8]),  .AXI_08_ARVALID (h_arvalid[8]),
         .AXI_08_ARREADY      (h_arready[8]),
@@ -186,7 +186,7 @@ module vcu128_hbm #(
         .AXI_08_BREADY       (h_bready[8]), .AXI_08_BID     (h_bid[8]),     .AXI_08_BRESP (h_bresp[8]),
         .AXI_08_BVALID       (h_bvalid[8]),
         // h_*[9]: AXI_09
-        .AXI_09_ACLK         (aclk), .AXI_09_ARESET_N (aresetn),
+        .AXI_09_ACLK         (aclk), .AXI_09_ARESET_N (aresetn[0]),
         .AXI_09_ARADDR       (h_araddr[9]), .AXI_09_ARBURST (h_arburst[9]), .AXI_09_ARID (h_arid[9]),
         .AXI_09_ARLEN        (h_arlen[9]),  .AXI_09_ARSIZE  (h_arsize[9]),  .AXI_09_ARVALID (h_arvalid[9]),
         .AXI_09_ARREADY      (h_arready[9]),
@@ -201,7 +201,7 @@ module vcu128_hbm #(
         .AXI_09_BREADY       (h_bready[9]), .AXI_09_BID     (h_bid[9]),     .AXI_09_BRESP (h_bresp[9]),
         .AXI_09_BVALID       (h_bvalid[9]),
         // h_*[10]: AXI_10
-        .AXI_10_ACLK         (aclk), .AXI_10_ARESET_N (aresetn),
+        .AXI_10_ACLK         (aclk), .AXI_10_ARESET_N (aresetn[0]),
         .AXI_10_ARADDR       (h_araddr[10]), .AXI_10_ARBURST (h_arburst[10]), .AXI_10_ARID (h_arid[10]),
         .AXI_10_ARLEN        (h_arlen[10]),  .AXI_10_ARSIZE  (h_arsize[10]),  .AXI_10_ARVALID (h_arvalid[10]),
         .AXI_10_ARREADY      (h_arready[10]),
@@ -216,7 +216,7 @@ module vcu128_hbm #(
         .AXI_10_BREADY       (h_bready[10]), .AXI_10_BID     (h_bid[10]),     .AXI_10_BRESP (h_bresp[10]),
         .AXI_10_BVALID       (h_bvalid[10]),
         // h_*[11]: AXI_11
-        .AXI_11_ACLK         (aclk), .AXI_11_ARESET_N (aresetn),
+        .AXI_11_ACLK         (aclk), .AXI_11_ARESET_N (aresetn[0]),
         .AXI_11_ARADDR       (h_araddr[11]), .AXI_11_ARBURST (h_arburst[11]), .AXI_11_ARID (h_arid[11]),
         .AXI_11_ARLEN        (h_arlen[11]),  .AXI_11_ARSIZE  (h_arsize[11]),  .AXI_11_ARVALID (h_arvalid[11]),
         .AXI_11_ARREADY      (h_arready[11]),
@@ -231,7 +231,7 @@ module vcu128_hbm #(
         .AXI_11_BREADY       (h_bready[11]), .AXI_11_BID     (h_bid[11]),     .AXI_11_BRESP (h_bresp[11]),
         .AXI_11_BVALID       (h_bvalid[11]),
         // h_*[12]: AXI_12
-        .AXI_12_ACLK         (aclk), .AXI_12_ARESET_N (aresetn),
+        .AXI_12_ACLK         (aclk), .AXI_12_ARESET_N (aresetn[0]),
         .AXI_12_ARADDR       (h_araddr[12]), .AXI_12_ARBURST (h_arburst[12]), .AXI_12_ARID (h_arid[12]),
         .AXI_12_ARLEN        (h_arlen[12]),  .AXI_12_ARSIZE  (h_arsize[12]),  .AXI_12_ARVALID (h_arvalid[12]),
         .AXI_12_ARREADY      (h_arready[12]),
@@ -246,7 +246,7 @@ module vcu128_hbm #(
         .AXI_12_BREADY       (h_bready[12]), .AXI_12_BID     (h_bid[12]),     .AXI_12_BRESP (h_bresp[12]),
         .AXI_12_BVALID       (h_bvalid[12]),
         // h_*[13]: AXI_13
-        .AXI_13_ACLK         (aclk), .AXI_13_ARESET_N (aresetn),
+        .AXI_13_ACLK         (aclk), .AXI_13_ARESET_N (aresetn[0]),
         .AXI_13_ARADDR       (h_araddr[13]), .AXI_13_ARBURST (h_arburst[13]), .AXI_13_ARID (h_arid[13]),
         .AXI_13_ARLEN        (h_arlen[13]),  .AXI_13_ARSIZE  (h_arsize[13]),  .AXI_13_ARVALID (h_arvalid[13]),
         .AXI_13_ARREADY      (h_arready[13]),
@@ -261,7 +261,7 @@ module vcu128_hbm #(
         .AXI_13_BREADY       (h_bready[13]), .AXI_13_BID     (h_bid[13]),     .AXI_13_BRESP (h_bresp[13]),
         .AXI_13_BVALID       (h_bvalid[13]),
         // h_*[14]: AXI_14
-        .AXI_14_ACLK         (aclk), .AXI_14_ARESET_N (aresetn),
+        .AXI_14_ACLK         (aclk), .AXI_14_ARESET_N (aresetn[0]),
         .AXI_14_ARADDR       (h_araddr[14]), .AXI_14_ARBURST (h_arburst[14]), .AXI_14_ARID (h_arid[14]),
         .AXI_14_ARLEN        (h_arlen[14]),  .AXI_14_ARSIZE  (h_arsize[14]),  .AXI_14_ARVALID (h_arvalid[14]),
         .AXI_14_ARREADY      (h_arready[14]),
@@ -276,7 +276,7 @@ module vcu128_hbm #(
         .AXI_14_BREADY       (h_bready[14]), .AXI_14_BID     (h_bid[14]),     .AXI_14_BRESP (h_bresp[14]),
         .AXI_14_BVALID       (h_bvalid[14]),
         // h_*[15]: AXI_15
-        .AXI_15_ACLK         (aclk), .AXI_15_ARESET_N (aresetn),
+        .AXI_15_ACLK         (aclk), .AXI_15_ARESET_N (aresetn[0]),
         .AXI_15_ARADDR       (h_araddr[15]), .AXI_15_ARBURST (h_arburst[15]), .AXI_15_ARID (h_arid[15]),
         .AXI_15_ARLEN        (h_arlen[15]),  .AXI_15_ARSIZE  (h_arsize[15]),  .AXI_15_ARVALID (h_arvalid[15]),
         .AXI_15_ARREADY      (h_arready[15]),
@@ -291,7 +291,7 @@ module vcu128_hbm #(
         .AXI_15_BREADY       (h_bready[15]), .AXI_15_BID     (h_bid[15]),     .AXI_15_BRESP (h_bresp[15]),
         .AXI_15_BVALID       (h_bvalid[15]),
         // h_*[16]: AXI_16
-        .AXI_16_ACLK         (aclk), .AXI_16_ARESET_N (aresetn),
+        .AXI_16_ACLK         (aclk), .AXI_16_ARESET_N (aresetn[1]),
         .AXI_16_ARADDR       (h_araddr[16]), .AXI_16_ARBURST (h_arburst[16]), .AXI_16_ARID (h_arid[16]),
         .AXI_16_ARLEN        (h_arlen[16]),  .AXI_16_ARSIZE  (h_arsize[16]),  .AXI_16_ARVALID (h_arvalid[16]),
         .AXI_16_ARREADY      (h_arready[16]),
@@ -306,7 +306,7 @@ module vcu128_hbm #(
         .AXI_16_BREADY       (h_bready[16]), .AXI_16_BID     (h_bid[16]),     .AXI_16_BRESP (h_bresp[16]),
         .AXI_16_BVALID       (h_bvalid[16]),
         // h_*[17]: AXI_17
-        .AXI_17_ACLK         (aclk), .AXI_17_ARESET_N (aresetn),
+        .AXI_17_ACLK         (aclk), .AXI_17_ARESET_N (aresetn[1]),
         .AXI_17_ARADDR       (h_araddr[17]), .AXI_17_ARBURST (h_arburst[17]), .AXI_17_ARID (h_arid[17]),
         .AXI_17_ARLEN        (h_arlen[17]),  .AXI_17_ARSIZE  (h_arsize[17]),  .AXI_17_ARVALID (h_arvalid[17]),
         .AXI_17_ARREADY      (h_arready[17]),
@@ -321,7 +321,7 @@ module vcu128_hbm #(
         .AXI_17_BREADY       (h_bready[17]), .AXI_17_BID     (h_bid[17]),     .AXI_17_BRESP (h_bresp[17]),
         .AXI_17_BVALID       (h_bvalid[17]),
         // h_*[18]: AXI_18
-        .AXI_18_ACLK         (aclk), .AXI_18_ARESET_N (aresetn),
+        .AXI_18_ACLK         (aclk), .AXI_18_ARESET_N (aresetn[1]),
         .AXI_18_ARADDR       (h_araddr[18]), .AXI_18_ARBURST (h_arburst[18]), .AXI_18_ARID (h_arid[18]),
         .AXI_18_ARLEN        (h_arlen[18]),  .AXI_18_ARSIZE  (h_arsize[18]),  .AXI_18_ARVALID (h_arvalid[18]),
         .AXI_18_ARREADY      (h_arready[18]),
@@ -336,7 +336,7 @@ module vcu128_hbm #(
         .AXI_18_BREADY       (h_bready[18]), .AXI_18_BID     (h_bid[18]),     .AXI_18_BRESP (h_bresp[18]),
         .AXI_18_BVALID       (h_bvalid[18]),
         // h_*[19]: AXI_19
-        .AXI_19_ACLK         (aclk), .AXI_19_ARESET_N (aresetn),
+        .AXI_19_ACLK         (aclk), .AXI_19_ARESET_N (aresetn[1]),
         .AXI_19_ARADDR       (h_araddr[19]), .AXI_19_ARBURST (h_arburst[19]), .AXI_19_ARID (h_arid[19]),
         .AXI_19_ARLEN        (h_arlen[19]),  .AXI_19_ARSIZE  (h_arsize[19]),  .AXI_19_ARVALID (h_arvalid[19]),
         .AXI_19_ARREADY      (h_arready[19]),
@@ -351,7 +351,7 @@ module vcu128_hbm #(
         .AXI_19_BREADY       (h_bready[19]), .AXI_19_BID     (h_bid[19]),     .AXI_19_BRESP (h_bresp[19]),
         .AXI_19_BVALID       (h_bvalid[19]),
         // h_*[20]: AXI_20
-        .AXI_20_ACLK         (aclk), .AXI_20_ARESET_N (aresetn),
+        .AXI_20_ACLK         (aclk), .AXI_20_ARESET_N (aresetn[1]),
         .AXI_20_ARADDR       (h_araddr[20]), .AXI_20_ARBURST (h_arburst[20]), .AXI_20_ARID (h_arid[20]),
         .AXI_20_ARLEN        (h_arlen[20]),  .AXI_20_ARSIZE  (h_arsize[20]),  .AXI_20_ARVALID (h_arvalid[20]),
         .AXI_20_ARREADY      (h_arready[20]),
@@ -366,7 +366,7 @@ module vcu128_hbm #(
         .AXI_20_BREADY       (h_bready[20]), .AXI_20_BID     (h_bid[20]),     .AXI_20_BRESP (h_bresp[20]),
         .AXI_20_BVALID       (h_bvalid[20]),
         // h_*[21]: AXI_21
-        .AXI_21_ACLK         (aclk), .AXI_21_ARESET_N (aresetn),
+        .AXI_21_ACLK         (aclk), .AXI_21_ARESET_N (aresetn[1]),
         .AXI_21_ARADDR       (h_araddr[21]), .AXI_21_ARBURST (h_arburst[21]), .AXI_21_ARID (h_arid[21]),
         .AXI_21_ARLEN        (h_arlen[21]),  .AXI_21_ARSIZE  (h_arsize[21]),  .AXI_21_ARVALID (h_arvalid[21]),
         .AXI_21_ARREADY      (h_arready[21]),
@@ -381,7 +381,7 @@ module vcu128_hbm #(
         .AXI_21_BREADY       (h_bready[21]), .AXI_21_BID     (h_bid[21]),     .AXI_21_BRESP (h_bresp[21]),
         .AXI_21_BVALID       (h_bvalid[21]),
         // h_*[22]: AXI_22
-        .AXI_22_ACLK         (aclk), .AXI_22_ARESET_N (aresetn),
+        .AXI_22_ACLK         (aclk), .AXI_22_ARESET_N (aresetn[1]),
         .AXI_22_ARADDR       (h_araddr[22]), .AXI_22_ARBURST (h_arburst[22]), .AXI_22_ARID (h_arid[22]),
         .AXI_22_ARLEN        (h_arlen[22]),  .AXI_22_ARSIZE  (h_arsize[22]),  .AXI_22_ARVALID (h_arvalid[22]),
         .AXI_22_ARREADY      (h_arready[22]),
@@ -396,7 +396,7 @@ module vcu128_hbm #(
         .AXI_22_BREADY       (h_bready[22]), .AXI_22_BID     (h_bid[22]),     .AXI_22_BRESP (h_bresp[22]),
         .AXI_22_BVALID       (h_bvalid[22]),
         // h_*[23]: AXI_23
-        .AXI_23_ACLK         (aclk), .AXI_23_ARESET_N (aresetn),
+        .AXI_23_ACLK         (aclk), .AXI_23_ARESET_N (aresetn[1]),
         .AXI_23_ARADDR       (h_araddr[23]), .AXI_23_ARBURST (h_arburst[23]), .AXI_23_ARID (h_arid[23]),
         .AXI_23_ARLEN        (h_arlen[23]),  .AXI_23_ARSIZE  (h_arsize[23]),  .AXI_23_ARVALID (h_arvalid[23]),
         .AXI_23_ARREADY      (h_arready[23]),
@@ -411,7 +411,7 @@ module vcu128_hbm #(
         .AXI_23_BREADY       (h_bready[23]), .AXI_23_BID     (h_bid[23]),     .AXI_23_BRESP (h_bresp[23]),
         .AXI_23_BVALID       (h_bvalid[23]),
         // h_*[24]: AXI_24
-        .AXI_24_ACLK         (aclk), .AXI_24_ARESET_N (aresetn),
+        .AXI_24_ACLK         (aclk), .AXI_24_ARESET_N (aresetn[1]),
         .AXI_24_ARADDR       (h_araddr[24]), .AXI_24_ARBURST (h_arburst[24]), .AXI_24_ARID (h_arid[24]),
         .AXI_24_ARLEN        (h_arlen[24]),  .AXI_24_ARSIZE  (h_arsize[24]),  .AXI_24_ARVALID (h_arvalid[24]),
         .AXI_24_ARREADY      (h_arready[24]),
@@ -426,7 +426,7 @@ module vcu128_hbm #(
         .AXI_24_BREADY       (h_bready[24]), .AXI_24_BID     (h_bid[24]),     .AXI_24_BRESP (h_bresp[24]),
         .AXI_24_BVALID       (h_bvalid[24]),
         // h_*[25]: AXI_25
-        .AXI_25_ACLK         (aclk), .AXI_25_ARESET_N (aresetn),
+        .AXI_25_ACLK         (aclk), .AXI_25_ARESET_N (aresetn[1]),
         .AXI_25_ARADDR       (h_araddr[25]), .AXI_25_ARBURST (h_arburst[25]), .AXI_25_ARID (h_arid[25]),
         .AXI_25_ARLEN        (h_arlen[25]),  .AXI_25_ARSIZE  (h_arsize[25]),  .AXI_25_ARVALID (h_arvalid[25]),
         .AXI_25_ARREADY      (h_arready[25]),
@@ -441,7 +441,7 @@ module vcu128_hbm #(
         .AXI_25_BREADY       (h_bready[25]), .AXI_25_BID     (h_bid[25]),     .AXI_25_BRESP (h_bresp[25]),
         .AXI_25_BVALID       (h_bvalid[25]),
         // h_*[26]: AXI_26
-        .AXI_26_ACLK         (aclk), .AXI_26_ARESET_N (aresetn),
+        .AXI_26_ACLK         (aclk), .AXI_26_ARESET_N (aresetn[1]),
         .AXI_26_ARADDR       (h_araddr[26]), .AXI_26_ARBURST (h_arburst[26]), .AXI_26_ARID (h_arid[26]),
         .AXI_26_ARLEN        (h_arlen[26]),  .AXI_26_ARSIZE  (h_arsize[26]),  .AXI_26_ARVALID (h_arvalid[26]),
         .AXI_26_ARREADY      (h_arready[26]),
@@ -456,7 +456,7 @@ module vcu128_hbm #(
         .AXI_26_BREADY       (h_bready[26]), .AXI_26_BID     (h_bid[26]),     .AXI_26_BRESP (h_bresp[26]),
         .AXI_26_BVALID       (h_bvalid[26]),
         // h_*[27]: AXI_27
-        .AXI_27_ACLK         (aclk), .AXI_27_ARESET_N (aresetn),
+        .AXI_27_ACLK         (aclk), .AXI_27_ARESET_N (aresetn[1]),
         .AXI_27_ARADDR       (h_araddr[27]), .AXI_27_ARBURST (h_arburst[27]), .AXI_27_ARID (h_arid[27]),
         .AXI_27_ARLEN        (h_arlen[27]),  .AXI_27_ARSIZE  (h_arsize[27]),  .AXI_27_ARVALID (h_arvalid[27]),
         .AXI_27_ARREADY      (h_arready[27]),
@@ -471,7 +471,7 @@ module vcu128_hbm #(
         .AXI_27_BREADY       (h_bready[27]), .AXI_27_BID     (h_bid[27]),     .AXI_27_BRESP (h_bresp[27]),
         .AXI_27_BVALID       (h_bvalid[27]),
         // h_*[28]: AXI_28
-        .AXI_28_ACLK         (aclk), .AXI_28_ARESET_N (aresetn),
+        .AXI_28_ACLK         (aclk), .AXI_28_ARESET_N (aresetn[1]),
         .AXI_28_ARADDR       (h_araddr[28]), .AXI_28_ARBURST (h_arburst[28]), .AXI_28_ARID (h_arid[28]),
         .AXI_28_ARLEN        (h_arlen[28]),  .AXI_28_ARSIZE  (h_arsize[28]),  .AXI_28_ARVALID (h_arvalid[28]),
         .AXI_28_ARREADY      (h_arready[28]),
@@ -486,7 +486,7 @@ module vcu128_hbm #(
         .AXI_28_BREADY       (h_bready[28]), .AXI_28_BID     (h_bid[28]),     .AXI_28_BRESP (h_bresp[28]),
         .AXI_28_BVALID       (h_bvalid[28]),
         // h_*[29]: AXI_29
-        .AXI_29_ACLK         (aclk), .AXI_29_ARESET_N (aresetn),
+        .AXI_29_ACLK         (aclk), .AXI_29_ARESET_N (aresetn[1]),
         .AXI_29_ARADDR       (h_araddr[29]), .AXI_29_ARBURST (h_arburst[29]), .AXI_29_ARID (h_arid[29]),
         .AXI_29_ARLEN        (h_arlen[29]),  .AXI_29_ARSIZE  (h_arsize[29]),  .AXI_29_ARVALID (h_arvalid[29]),
         .AXI_29_ARREADY      (h_arready[29]),
@@ -501,7 +501,7 @@ module vcu128_hbm #(
         .AXI_29_BREADY       (h_bready[29]), .AXI_29_BID     (h_bid[29]),     .AXI_29_BRESP (h_bresp[29]),
         .AXI_29_BVALID       (h_bvalid[29]),
         // h_*[30]: AXI_30
-        .AXI_30_ACLK         (aclk), .AXI_30_ARESET_N (aresetn),
+        .AXI_30_ACLK         (aclk), .AXI_30_ARESET_N (aresetn[1]),
         .AXI_30_ARADDR       (h_araddr[30]), .AXI_30_ARBURST (h_arburst[30]), .AXI_30_ARID (h_arid[30]),
         .AXI_30_ARLEN        (h_arlen[30]),  .AXI_30_ARSIZE  (h_arsize[30]),  .AXI_30_ARVALID (h_arvalid[30]),
         .AXI_30_ARREADY      (h_arready[30]),
@@ -516,7 +516,7 @@ module vcu128_hbm #(
         .AXI_30_BREADY       (h_bready[30]), .AXI_30_BID     (h_bid[30]),     .AXI_30_BRESP (h_bresp[30]),
         .AXI_30_BVALID       (h_bvalid[30]),
         // h_*[31]: AXI_31
-        .AXI_31_ACLK         (aclk), .AXI_31_ARESET_N (aresetn),
+        .AXI_31_ACLK         (aclk), .AXI_31_ARESET_N (aresetn[1]),
         .AXI_31_ARADDR       (h_araddr[31]), .AXI_31_ARBURST (h_arburst[31]), .AXI_31_ARID (h_arid[31]),
         .AXI_31_ARLEN        (h_arlen[31]),  .AXI_31_ARSIZE  (h_arsize[31]),  .AXI_31_ARVALID (h_arvalid[31]),
         .AXI_31_ARREADY      (h_arready[31]),

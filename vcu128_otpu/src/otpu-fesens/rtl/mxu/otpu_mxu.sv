@@ -54,6 +54,13 @@ module otpu_mxu
   parameter int IMPL  = 2,       // the dot product: 2 systolic (the only one; CFG_UARCH reports it)
   parameter int CL    = 16,      // products per cascade chain (at most D/8)
   parameter int E     = 0,       // epilogue lanes (0: MCOLS / 2, at least 1; more than MCOLS: MCOLS)
+  parameter bit P2    = 1'b0, // experimental two-root M1 feed; ISA geometry stays MCOLS4
+  // P4 (needs P2): FP4 PAIR M1 as four streams on the same four columns, two products a DSP
+  // (otpu_pe4: the low field slots 0 / 1, the high field slots 2 / 3), a second column end per
+  // column for the high field; other commands as with P2
+  parameter bit P4    = 1'b0,
+  parameter bit CHASH = 1'b1, // P4's feeds 3 / 4: the slice's channel map (otpu_native_dram)
+  parameter bit FIFO_URAM = 1'b0, // both synchronous weight/scale contexts; never CDC
   parameter int SID   = 0
 ) (
   input  logic                  clk,
@@ -90,6 +97,25 @@ module otpu_mxu
   input  logic                  b_gnt,
   input  logic                  b_rvalid,
   input  logic [D*8-1:0]        b_rdata,
+  // Second ordered feed, used only by P2. Same address units as A/B.
+  output logic a2_req,
+  output logic [31:0] a2_addr,
+  input logic a2_gnt, a2_rvalid,
+  input logic [255:0] a2_rdata,
+  output logic b2_req,
+  output logic [31:0] b2_addr,
+  input logic b2_gnt, b2_rvalid,
+  input logic [D*8-1:0] b2_rdata,
+  // P4's third and fourth feeds (slots 2, 3; index 0, 1) on their channels' native read ports
+  // ([feed][channel], otpu_mxu_stream_feed); tied off without P4
+  output logic [1:0][1:0]        s34_cvalid,
+  input  logic [1:0][1:0]        s34_cready,
+  output logic [1:0][1:0][24:0]  s34_caddr,
+  input  logic [1:0][1:0]        s34_rvalid,
+  input  logic [1:0][1:0][511:0] s34_rdata,
+  input  logic                   s34_write_idle,   // the accelerator's writes are out
+  input  logic                   s34_aflush,       // drop the feeds' reused scale beats
+  output logic [1:0]             s34_rd_idle,
   // TMEM (read port for ACC, write port)
   output logic [LANES-1:0]        t_ren,
   output logic [LANES-1:0][31:0]  t_raddr,
@@ -99,6 +125,114 @@ module otpu_mxu
   output logic [LANES-1:0][31:0]  t_wdata,
   input  logic                    t_gnt
 );
+  // Dispatcher runs after register address resolution in the slice. Unsupported flags
+  // retain the original engine. No instruction, layout, quantization or ISA hash changes.
+  // A P2 command is represented internally as two result slots per synchronized N step.
+  // Slot 0 is [0,floor(N/2)), slot 1 [floor(N/2),N). The shorter slot is masked
+  // on the final odd-N step; it issues/pops no fictitious weight or scale entry.
+  wire use_p2 = P2 && MCOLS == 4 && D == 128 && cmd.w6[23:16] == 1 &&
+                cmd.w4[15:0] >= 2 && cmd.w4[23:16] != 0 && !cmd.flags[2] &&
+                (!cmd.flags[7] || cmd.flags[0]) &&
+                (cmd.flags[5:4] == 0 || (cmd.flags[5:4] == 2 && cmd.flags[6]));
+  // P4: FP4 PAIR M1 with N >= 4 as four slots of q = ceil(N/4) rows, slot e from row e * q: slots
+  // 0 and 1 have q rows, 2 and 3 q or fewer (possibly none). Internally M = 4 and ors = q, so the
+  // drain writes slot e's row n at out + n + e * q: the MM's own row e * q + n.
+  // INT8 M1 (P2's other format) runs as four slots too, one a column, without packing: columns
+  // 1 / 3 take slots 2 / 3 on the high select (D = their weight), all four ACT row 0
+  wire use_p4 = P4 && use_p2 && ((cmd.flags[5:4] == 2 && cmd.flags[6]) || cmd.flags[5:4] == 0) &&
+                cmd.w4[15:0] >= 4;
+  wire [15:0] p4_q  = (cmd.w4[15:0] + 16'd3) >> 2;
+  wire [15:0] p4_n2 = (cmd.w4[15:0] <= 16'(2 * p4_q)) ? 16'd0 :
+                      (cmd.w4[15:0] - 16'(2 * p4_q) < p4_q) ? cmd.w4[15:0] - 16'(2 * p4_q) : p4_q;
+  wire [15:0] p4_n3 = (cmd.w4[15:0] <= 16'(3 * p4_q)) ? 16'd0 : cmd.w4[15:0] - 16'(3 * p4_q);
+  cmd_t icmd;
+  logic p2_mode, p4_mode, p4i8;            // p4i8: P4 of an INT8 command (no packing)
+  logic [15:0] p2_lo, p2_pi, p2_di, p4_c2, p4_c3;
+  // the accelerator's own stream (P2: the shorter slot 0) present in this step; P4: always
+  wire p2_present = !p2_mode || p4_mode || p2_pi < p2_lo;
+  wire p4_pr2 = p2_pi < p4_c2, p4_pr3 = p2_pi < p4_c3;   // P4 slots 2 / 3 in this pop step
+  always_comb begin
+    icmd = cmd;
+    if (use_p2) begin
+      icmd.w4[15:0] = cmd.w4[15:0] - (cmd.w4[15:0] >> 1);
+      icmd.w6[23:16] = 8'd2;
+      icmd.w6[15:0] = cmd.w4[15:0] >> 1;
+    end
+    if (use_p4) begin
+      icmd.w4[15:0] = p4_q;
+      icmd.w6[23:16] = 8'd4;
+      icmd.w6[15:0] = p4_q;
+    end
+  end
+  initial if (P4 && (!P2 || D / 8 / ((D / 8 < CL) ? D / 8 : CL) != 1))
+    $fatal(1, "otpu_mxu: P4 needs P2 and one chain a group");
+  initial if (P2 && (MCOLS != 4 || D != 128))
+    $fatal(1, "otpu_mxu: P2 requires D128/MCOLS4");
+  // Declared ahead of their use: inside the feeds' generate blocks a name not yet declared
+  // in the module is an implicit net of that block (IEEE 1800 6.10). Vivado bound .pop to an
+  // undriven g_p2_feed.pop (Synth 8-3848: the P2 FIFOs never popped, board M1 wrong 13.11.2026);
+  // the simulator resolved it to the module's pop, so simulation passed
+  logic pop, last_k, d_pop;
+  logic [1:0] p4v0, p4v1;                   // P4: slots 2 / 3 in the block at S0 / S1
+  logic p2_ready;
+  logic [D*8-1:0] p2_w0;
+  logic [95:0] p2_sr0;
+  logic [63:0] p2_sr1;
+  if (P2) begin : g_p2_feed
+    otpu_mxu_p2_feed #(.D(D), .DEPTH(DEPTH), .FIFO_URAM(FIFO_URAM)) feed (
+      .clk, .rst, .start(start && use_p2), .cmd, .ovr(use_p4), .o_lo(p4_q), .o_nr(p4_q),
+      .pop(pop && p2_mode), .ready(p2_ready), .w0(p2_w0), .sr0(p2_sr0), .sr1(p2_sr1),
+      .a_req(a2_req), .a_addr(a2_addr), .a_gnt(a2_gnt), .a_rvalid(a2_rvalid), .a_rdata(a2_rdata),
+      .b_req(b2_req), .b_addr(b2_addr), .b_gnt(b2_gnt), .b_rvalid(b2_rvalid), .b_rdata(b2_rdata));
+  end else begin : g_no_p2
+    assign a2_req = 0; assign b2_req = 0; assign a2_addr = 0; assign b2_addr = 0;
+    assign p2_ready = 1; assign p2_w0 = '0; assign p2_sr0 = '0; assign p2_sr1 = '0;
+  end
+  // P4's feeds 3 / 4: block RAM (URAM is width-bound: 1024 bits are 15 URAMs at any depth, and
+  // two more feeds a slice overflow an SLR's URAM), P4D chunks deep: a row (at most 255 chunks)
+  // and its prefetch fit
+  localparam int P4D = (DEPTH < 512) ? DEPTH : 512;
+  logic f3_ready, f4_ready;
+  logic [D*8-1:0] f3_w0, f4_w0;
+  logic [95:0] f3_sr0, f4_sr0;
+  logic [63:0] f3_sr1, f4_sr1;
+  if (P4) begin : g_p4_feed
+    for (genvar k = 0; k < 2; k++) begin : g_f
+      logic rdy;
+      logic [D*8-1:0] w;
+      logic [95:0] r0;
+      logic [63:0] r1;
+      otpu_mxu_stream_feed #(.D(D), .DEPTH(P4D), .CHASH(CHASH)) feed (
+        .clk, .rst, .start(start && use_p4), .cmd, .ovr(1'b1),
+        .o_lo(16'((2 + k) * p4_q)), .o_nr(k == 0 ? p4_n2 : p4_n3),
+        .pop(pop && p4_mode && (k == 0 ? p4_pr2 : p4_pr3)), .ready(rdy), .w0(w), .sr0(r0), .sr1(r1),
+        .write_idle(s34_write_idle), .aflush(s34_aflush), .rd_idle(s34_rd_idle[k]),
+        .n_cvalid(s34_cvalid[k]), .n_cready(s34_cready[k]), .n_caddr(s34_caddr[k]),
+        .n_rvalid(s34_rvalid[k]), .n_rdata(s34_rdata[k]));
+      if (k == 0) begin : g3
+        assign f3_ready = rdy; assign f3_w0 = w; assign f3_sr0 = r0; assign f3_sr1 = r1;
+      end else begin : g4
+        assign f4_ready = rdy; assign f4_w0 = w; assign f4_sr0 = r0; assign f4_sr1 = r1;
+      end
+    end
+  end else begin : g_no_p4
+    assign s34_cvalid = '0; assign s34_caddr = '0; assign s34_rd_idle = '1;
+    assign f3_ready = 1'b1; assign f4_ready = 1'b1;
+    assign f3_w0 = '0; assign f4_w0 = '0; assign f3_sr0 = '0; assign f4_sr0 = '0;
+    assign f3_sr1 = '0; assign f4_sr1 = '0;
+  end
+  // Drain barrier: with P2 enabled there is one accepted MM at a time. A new
+  // start cannot change the roots/late PE selects while an old command drains.
+  always_ff @(posedge clk)
+    if (rst) begin p2_mode <= 0; p2_lo <= 0; p2_pi <= 0; p2_di <= 0; p4_mode <= 0; p4i8 <= 0; p4_c2 <= 0; p4_c3 <= 0; end
+    else begin
+      if (start) begin
+        p2_mode <= use_p2; p2_lo <= cmd.w4[15:0] >> 1; p2_pi <= 0; p2_di <= 0;
+        p4_mode <= use_p4; p4i8 <= use_p4 && cmd.flags[5:4] == 0; p4_c2 <= p4_n2; p4_c3 <= p4_n3;
+      end
+      if (pop && last_k) p2_pi <= p2_pi + 1'b1;
+      if (d_pop) p2_di <= p2_di + 1'b1;
+    end
   localparam int BW = $clog2(LANES);
   localparam int PW = $clog2(DEPTH);
   localparam int LM = 2, LA = 4;
@@ -139,12 +273,13 @@ module otpu_mxu
 `ifndef SYNTHESIS
   // a replayed row (M > MCOLS) must fit the FIFO: its chunks (4-bit: two blocks each)
   always @(posedge clk) if (!rst && start) begin
-    if (int'(cmd.w6[23:16]) > ROWS) $fatal(1, "otpu_mxu: M %0d > ROWS %0d", cmd.w6[23:16], ROWS);
-    if (int'(cmd.w6[23:16]) > MCOLS && ((cmd.flags[5:4] != WF_W8) ?
-        (int'(cmd.w4[23:16]) + 1) / 2 : int'(cmd.w4[23:16])) > DEPTH)
+    if (int'(icmd.w6[23:16]) > ROWS) $fatal(1, "otpu_mxu: M %0d > ROWS %0d", icmd.w6[23:16], ROWS);
+    if (int'(icmd.w6[23:16]) > MCOLS && ((icmd.flags[5:4] != WF_W8) ?
+        (int'(icmd.w4[23:16]) + 1) / 2 : int'(icmd.w4[23:16])) > DEPTH)
       $fatal(1, "otpu_mxu: a replayed row (M > MCOLS) must fit the FIFO: KB %0d, DEPTH %0d",
-             cmd.w4[23:16], DEPTH);
-    if (cmd.flags[6] && cmd.flags[5:4] != WF_W8 && 2 * int'(cmd.w6[23:16]) > MCOLS)
+             icmd.w4[23:16], DEPTH);
+    // (P4: M = 4 is its four slots on two column pairs, not four PAIR rows)
+    if (icmd.flags[6] && icmd.flags[5:4] != WF_W8 && 2 * int'(icmd.w6[23:16]) > MCOLS && !use_p4)
       $fatal(1, "otpu_mxu: PAIR needs 2*M <= MCOLS");
   end
 `endif
@@ -171,12 +306,12 @@ module otpu_mxu
 
   // ================================================================== command queue (2)
   // PAIR: 4-bit only; a row is ceil(KB/2) advances of one chunk each. KB is 8 bits, k0 above it
-  wire        cmd_pair = cmd.flags[6] && cmd.flags[5:4] != WF_W8;
-  wire [7:0]  cmd_KB8 = cmd.w4[23:16];
+  wire        cmd_pair = icmd.flags[6] && icmd.flags[5:4] != WF_W8;
+  wire [7:0]  cmd_KB8 = icmd.w4[23:16];
   wire [15:0] cmd_KBa = cmd_pair ? (16'(cmd_KB8) + 16'd1) >> 1 : 16'(cmd_KB8);
-  wire [31:0] cmd_total = 32'(cmd.w4[15:0]) * 32'(cmd_KBa);   // advances (chunk requests)
+  wire [31:0] cmd_total = 32'(icmd.w4[15:0]) * 32'(cmd_KBa);   // advances (chunk requests)
   // cmd_total == 0 without the multiply (a product of two factors is zero iff one is)
-  wire        cmd_tz = (cmd.w4[15:0] == 16'd0) || (cmd_KB8 == 8'd0);
+  wire        cmd_tz = (icmd.w4[15:0] == 16'd0) || (cmd_KB8 == 8'd0);
 `ifndef SYNTHESIS
   always @(posedge clk)
     if (!rst && start && cmd_tz != (cmd_total == 0))
@@ -213,38 +348,42 @@ module otpu_mxu
   always_comb begin
     int g;
     cmd_e = '0;
-    cmd_e.out   = cmd.w3;
+    cmd_e.out   = icmd.w3;
     cmd_e.total = cmd_total;
     cmd_e.tz    = cmd_tz;
     cmd_e.KB    = 16'(cmd_KB8);
     cmd_e.KBa   = cmd_KBa;
     cmd_e.pair  = cmd_pair;
-    for (int j = 0; j < MCOLS; j++) cmd_e.hi[j] = cmd_pair && 32'(j) >= 32'(cmd.w6[23:16]);
-    cmd_e.mxo   = cmd.w3 + 32'(cmd.w6[23:16]) * 32'(cmd.w6[15:0]);
-    cmd_e.M     = cmd.w6[23:16];
-    cmd_e.run   = drain_run(cmd.w6[15:0]);
-    cmd_e.ab    = cmd.w6[31:24];
-    cmd_e.unit  = cmd.flags[0];
-    cmd_e.rsc   = cmd.flags[7] && !cmd.flags[0];
-    cmd_e.wf    = cmd.flags[5:4];
-    cmd_e.acc   = cmd.flags[1];
-    cmd_e.rmax  = cmd.flags[2];
-    cmd_e.asc   = cmd.flags[3];
+    for (int j = 0; j < MCOLS; j++) cmd_e.hi[j] = cmd_pair && 32'(j) >= 32'(icmd.w6[23:16]);
+    cmd_e.mxo   = icmd.w3 + 32'(icmd.w6[23:16]) * 32'(icmd.w6[15:0]);
+    cmd_e.M     = icmd.w6[23:16];
+    cmd_e.run   = drain_run(icmd.w6[15:0]);
+    cmd_e.ab    = icmd.w6[31:24];
+    cmd_e.unit  = icmd.flags[0];
+    cmd_e.rsc   = icmd.flags[7] && !icmd.flags[0];
+    cmd_e.wf    = icmd.flags[5:4];
+    cmd_e.acc   = icmd.flags[1];
+    cmd_e.rmax  = icmd.flags[2];
+    cmd_e.asc   = icmd.flags[3];
     cmd_e.go    = 1'b0;
-    cmd_e.asa   = cmd.w2;
-    for (int j = 0; j < MCOLS; j++) cmd_e.jo[j] = 32'(j) * 32'(cmd.w6[15:0]);
-    g = (int'(cmd.w6[23:16]) + MCOLS - 1) / MCOLS;
+    cmd_e.asa   = icmd.w2;
+    for (int j = 0; j < MCOLS; j++) cmd_e.jo[j] = 32'(j) * 32'(icmd.w6[15:0]);
+    g = (int'(icmd.w6[23:16]) + MCOLS - 1) / MCOLS;
     if (g < 1) g = 1;
     cmd_e.G     = 8'(g);
-    cmd_e.Ml    = MW'(int'(cmd.w6[23:16]) - (g - 1) * MCOLS);
-    cmd_e.gs    = 32'(MCOLS) * 32'(cmd.w6[15:0]);
+    cmd_e.Ml    = MW'(int'(icmd.w6[23:16]) - (g - 1) * MCOLS);
+    cmd_e.gs    = 32'(MCOLS) * 32'(icmd.w6[15:0]);
     cmd_e.g1    = (g == 1);
     cmd_e.dnl   = (cmd_e.run < cmd_e.Ml) ? cmd_e.run : cmd_e.Ml;
     cmd_e.dfl   = (cmd_e.Ml <= cmd_e.run);
     // the ACT RAM columns its advances read: every column with replay (G > 1), else rows j < M
     // (PAIR: and the high rows j < 2M); the others are no output's
     for (int j = 0; j < MCOLS; j++)
-      cmd_e.cm[j] = (g > 1) || 32'(j) < (cmd_pair ? 32'd2 : 32'd1) * 32'(cmd.w6[23:16]);
+      cmd_e.cm[j] = (g > 1) || 32'(j) < (cmd_pair ? 32'd2 : 32'd1) * 32'(icmd.w6[23:16]);
+    if (use_p2) begin
+      cmd_e.hi = (cmd_pair || use_p4) ? MCOLS'(4'b1010) : '0;
+      cmd_e.cm = cmd_pair ? MCOLS'(4'b0011) : MCOLS'(4'b0001);
+    end
   end
 
   // Two heads (docs/mxu_systolic.md): the drain's head is h, the oldest command: its results are
@@ -315,7 +454,7 @@ module otpu_mxu
   logic        cl_ld;
   logic [RFW:0] rows_live;                  // the head's rows popped (first block), not drained
   logic [RFW:0] rows_p;                     // the pop head's, while it is not the head
-  wire last_k   = (ck + 1 == c_KBa);
+  assign last_k = (ck + 1 == c_KBa);
   wire last_g   = (cg + 1 == p_G);          // the row's last group: its pops free FIFO entries
   wire more     = p_act && (c_left != 0);
   // the chunk of advance ck (4-bit without PAIR: two advances a chunk) and whether the advance
@@ -324,19 +463,20 @@ module otpu_mxu
   wire cdone    = !c_w4 || c_pair || ck[0] || last_k;
   // advance ck's chunk and scale entry are in the FIFOs: the next entries (one group), or entry
   // ckc of the row (group 0 of several; the later groups find the whole row)
-  wire f_av     = (p_G == 8'd1) ? (f_count != 0) : (cg != 0 || 32'(f_count) > 32'(ckc));
-  wire s_av     = (p_G == 8'd1) ? (s_count != 0) : (cg != 0 || 32'(s_count) > 32'(ckc));
+  wire f_av     = !p2_present || ((p_G == 8'd1) ? (f_count != 0) : (cg != 0 || 32'(f_count) > 32'(ckc)));
+  wire s_av     = !p2_present || ((p_G == 8'd1) ? (s_count != 0) : (cg != 0 || 32'(s_count) > 32'(ckc)));
   // pop: one block (PAIR: one chunk) advances into the pipeline; fpop: its chunk leaves the FIFO
   // (4-bit without PAIR: after the high half, or after the row's last block; replay: in the row's
   // last group). A row's first advance pops only once all of the row's chunks and scale entries
   // are in the FIFOs (a later group finds them there), so a row never stalls in its middle: a
   // cycle without a pop is a bubble between rows
   wire [15:0] c_rch = (c_w4 && !c_pair) ? 16'((32'(c_KBa) + 1) / 2) : c_KBa;   // chunks a row
-  wire row_in   = cg != 0 ||
-                  (32'(f_count) >= 32'(c_rch) && (c_unit || 32'(s_count) >= 32'(c_rch)));
-  wire pop      = more && f_av && (c_unit || s_av) &&
+  wire row_in   = (!p2_mode || p2_ready) &&
+                  (!p4_mode || ((f3_ready || !p4_pr2) && (f4_ready || !p4_pr3))) && (!p2_present || cg != 0 ||
+                  (32'(f_count) >= 32'(c_rch) && (c_unit || 32'(s_count) >= 32'(c_rch))));
+  assign pop    = more && f_av && (c_unit || s_av) &&
                   (ck != 0 || (row_in && (RFW+2)'(rows_live) + (RFW+2)'(rows_p) < (RFW+2)'(RF)));
-  wire fpop     = pop && last_g && cdone;
+  wire fpop     = pop && last_g && cdone && p2_present;
 `ifndef SYNTHESIS
   always @(posedge clk) if (!rst) begin
     if (more && ck != 0 && !pop) $fatal(1, "otpu_mxu: row stalled at advance %0d", ck);
@@ -391,7 +531,7 @@ module otpu_mxu
     end
   end
 
-  assign rdy = !i_act && !i_ini && (q_n < 2);
+  assign rdy = !i_act && !i_ini && (q_n < 2) && (!P2 || q_n == 0);
   assign computing = pop;
   assign pf_level  = f_count;
   assign pf_starve = more && f_count == 0;
@@ -449,7 +589,7 @@ module otpu_mxu
   always @(posedge clk)
     if (!rst && pop)
       for (int j = 0; j < MCOLS; j++)
-        if (!act_ren[j] && (!last_g || 32'(j) < (c_pair ? 32'd2 : 32'd1) * 32'(pop_e.Ml)))
+        if (!p2_mode && !act_ren[j] && (!last_g || 32'(j) < (c_pair ? 32'd2 : 32'd1) * 32'(pop_e.Ml)))
           $fatal(1, "otpu_mxu: column %0d of an output row does not read its ACT block (M %0d)",
                  j, p_M);
   // co-sim statistic of the ACT RAM reads (otpu_slice prints them at the dump: rtlsim's
@@ -526,9 +666,9 @@ module otpu_mxu
     end
   logic [95:0] sr0;                          // the S0 scale entry: {Sw, low block}, high block
   logic [63:0] sr1;
-  otpu_ram_1r1w #(.W(96), .N(DEPTH), .STYLE("block")) u_fs0 (
+  otpu_ram_1r1w #(.W(96), .N(DEPTH), .STYLE(FIFO_URAM ? "ultra" : "block")) u_fs0 (
     .clk, .we(r_we0), .wa(s_tail), .wd(r_wd0), .re(1'b1), .ra(s_rd), .rd(sr0));
-  otpu_ram_1r1w #(.W(64), .N(DEPTH), .STYLE("block")) u_fs1 (
+  otpu_ram_1r1w #(.W(64), .N(DEPTH), .STYLE(FIFO_URAM ? "ultra" : "block")) u_fs1 (
     .clk, .we(r_we1), .wa(s_tail), .wd(r_wd1), .re(1'b1), .ra(s_rd), .rd(sr1));
 
   // ================================================================== compute pipeline
@@ -544,7 +684,15 @@ module otpu_mxu
   logic [D*8-1:0]      w0;                  // the chunk (FIFO read register)
   logic [MCOLS*D*8-1:0] a0;
   // S0's ACT RAM block and scale records are the ACT RAM's registered read
-  assign a0 = act_data;
+  for (genvar j = 0; j < MCOLS; j++) begin : g_p2_act
+    localparam int R = j % 2;
+    assign a0[j*D*8 +: D*8] = (P2 && p2_mode) ? act_data[((P4 && p4i8) ? 0 : R)*D*8 +: D*8] : act_data[j*D*8 +: D*8];
+  end
+  wire [MCOLS*64-1:0] as0;
+  for (genvar j = 0; j < MCOLS; j++) begin : g_p2_as
+    localparam int R = j % 2;
+    assign as0[j*64 +: 64] = (P2 && p2_mode) ? act_scale[((P4 && p4i8) ? 0 : R)*64 +: 64] : act_scale[j*64 +: 64];
+  end
   logic cu0, pr0, rs0;
   logic [1:0] wf0;
   logic [MCOLS-1:0] hi0;                    // PAIR: the columns of the high block
@@ -582,7 +730,7 @@ module otpu_mxu
     localparam int LO = fg_lo(g);
     localparam int W = ((g == FG - 1) ? FW : fg_lo(g + 1)) - LO;
     (* keep_hierarchy = "yes" *)
-    otpu_ram_1r1w #(.W(W), .N(DEPTH), .STYLE("block")) u_fd (
+    otpu_ram_1r1w #(.W(W), .N(DEPTH), .STYLE(FIFO_URAM ? "ultra" : "block")) u_fd (
       .clk, .we(b_rvalid), .wa(f_tl[g]), .wd(b_rdata[LO +: W]), .re(1'b1), .ra(f_rdl[g]),
       .rd(w0[LO +: W]));
   end
@@ -611,6 +759,7 @@ module otpu_mxu
     end
     cu0 <= c_unit;
     rs0 <= c_rsc;
+    p4v0 <= {pop && p4_mode && p4_pr3, pop && p4_mode && p4_pr2};
     wf0 <= c_wf;
     pr0 <= c_pair;
     hi0 <= c_hi;
@@ -646,17 +795,24 @@ module otpu_mxu
   endfunction
   // the low block: the advance's half (4-bit without PAIR) or the entry's low block
   wire [63:0] blo0 = (w40 && !pr0 && m0.h) ? sr1 : sr0[63:0];
-  bdec_t dlo1, dhi1;
+  bdec_t dlo1, dhi1, p2_dlo1, p2_dhi1, f3_dlo1, f3_dhi1, f4_dlo1, f4_dhi1;
   logic  vlo1, vhi1;
   logic [MCOLS-1:0][3:0][7:0] da1;
   logic [MCOLS-1:0] hi1;
   always_ff @(posedge clk) begin
+    p2_dlo1 <= bdec(p2_sr0[63:0], wf0, cu0 || rs0);
+    p2_dhi1 <= bdec(p2_sr1, wf0, cu0 || rs0);
+    f3_dlo1 <= bdec(f3_sr0[63:0], wf0, cu0 || rs0);
+    f3_dhi1 <= bdec(f3_sr1, wf0, cu0 || rs0);
+    f4_dlo1 <= bdec(f4_sr0[63:0], wf0, cu0 || rs0);
+    f4_dhi1 <= bdec(f4_sr1, wf0, cu0 || rs0);
+    p4v1 <= p4v0;
     dlo1 <= bdec(blo0, wf0, cu0 || rs0);
     dhi1 <= bdec(sr1, wf0, cu0 || rs0);
     vlo1 <= m0.v;
     vhi1 <= m0.v && m0.o;
     for (int j = 0; j < MCOLS; j++) begin
-      da1[j] <= act_scale[j*64 + 32 +: 32];
+      da1[j] <= as0[j*64 + 32 +: 32];
       hi1[j] <= hi0[j];
     end
   end
@@ -670,10 +826,39 @@ module otpu_mxu
         logic        v;
         s = hi1[j] ? dhi1.s[g] : dlo1.s[g];
         m = hi1[j] ? dhi1.m[g] : dlo1.m[g];
+        if (P2 && p2_mode && j >= 2) begin
+          s = hi1[j] ? p2_dhi1.s[g] : p2_dlo1.s[g];
+          m = hi1[j] ? p2_dhi1.m[g] : p2_dlo1.m[g];
+        end
         v = hi1[j] ? vhi1 : vlo1;
+        // INT8 P4: columns 1 / 3 are slots 2 / 3 (their own scales, present or not)
+        if (P4 && p4i8 && j % 2 == 1) begin
+          s = (j == 1) ? f3_dlo1.s[g] : f4_dlo1.s[g];
+          m = (j == 1) ? f3_dlo1.m[g] : f4_dlo1.m[g];
+          v = vlo1 && ((j == 1) ? p4v1[0] : p4v1[1]);
+        end
         sh = s - 11'(da1[j][g / 2]);
         bm2[j][g] <= (v && !sh[10]) ? 17'(17'(m) << sh[4:0]) : 17'd0;
       end
+  // P4: the high field's B, per column from slot 2 (columns 0, 1) or 3 (2, 3); an absent slot's
+  // B is 0, so its (stale) weights add nothing
+  logic [MCOLS-1:0][7:0][16:0] bm2b;
+  if (P4) begin : g_bm2b
+    always_ff @(posedge clk)
+      for (int j = 0; j < MCOLS; j++)
+        for (int g = 0; g < 8; g++) begin
+          logic [10:0] sh, s;
+          logic [5:0]  m;
+          logic        v;
+          s = (j < 2) ? (hi1[j] ? f3_dhi1.s[g] : f3_dlo1.s[g]) : (hi1[j] ? f4_dhi1.s[g] : f4_dlo1.s[g]);
+          m = (j < 2) ? (hi1[j] ? f3_dhi1.m[g] : f3_dlo1.m[g]) : (hi1[j] ? f4_dhi1.m[g] : f4_dlo1.m[g]);
+          v = (hi1[j] ? vhi1 : vlo1) && ((j < 2) ? p4v1[0] : p4v1[1]) && !p4i8;
+          sh = s - 11'(da1[j][g / 2]);
+          bm2b[j][g] <= (v && !sh[10]) ? 17'(17'(m) << sh[4:0]) : 17'd0;
+        end
+  end else begin : g_no_bm2b
+    assign bm2b = '0;
+  end
   // the row's Sw (UNIT: 1) and each column's Sa * 2^-W, with every advance (the row's last
   // carries them to the result FIFO): fp_mul's flush and rounding at the bottom of the range
   wire [31:0] sw0 = cu0 ? F_ONE : sr0[95:64];
@@ -692,17 +877,20 @@ module otpu_mxu
     return {x[31], 31'd0};
   endfunction
   wire [4:0] wk = (wf0 == WF_W8) ? 5'd16 : (wf0 == WF_NV) ? 5'd13 : 5'd11;
-  logic [31:0] sw1;
+  logic [31:0] sw1, p2_sw1, f3_sw1, f4_sw1;
   logic [MCOLS-1:0][31:0] sap1;
   always_ff @(posedge clk) begin
     sw1 <= sw0;
-    for (int j = 0; j < MCOLS; j++) sap1[j] <= fp_pow2m(act_scale[j*64 +: 32], wk);
+    p2_sw1 <= cu0 ? F_ONE : p2_sr0[95:64];
+    f3_sw1 <= cu0 ? F_ONE : f3_sr0[95:64];
+    f4_sw1 <= cu0 ? F_ONE : f4_sr0[95:64];
+    for (int j = 0; j < MCOLS; j++) sap1[j] <= fp_pow2m(as0[j*64 +: 32], wk);
   end
 `ifndef SYNTHESIS
   always @(posedge clk)
     for (int j = 0; j < MCOLS; j++)
-      if (fp_pow2m(act_scale[j*64 +: 32], wk) != fp_mul(act_scale[j*64 +: 32], wpow))
-        $fatal(1, "otpu_mxu: Sa %h * 2^-%0d is not fp_mul's", act_scale[j*64 +: 32], wk);
+      if (fp_pow2m(as0[j*64 +: 32], wk) != fp_mul(as0[j*64 +: 32], wpow))
+        $fatal(1, "otpu_mxu: Sa %h * 2^-%0d is not fp_mul's", as0[j*64 +: 32], wk);
 `endif
 
   // ---- the systolic array (docs/mxu_systolic.md). The chunk is decoded once (S1), position i
@@ -720,12 +908,45 @@ module otpu_mxu
   for (genvar i = 0; i < D; i++) begin : g_wsk
     otpu_skew #(.W(16), .N(i % CLS)) u_w (.clk, .en(1'b1), .d(wd[i]), .q(wc[0][i]));
   end
+  logic [D-1:0][15:0] p2_wd, p2_root;
+  if (P2) begin : g_second_root
+    always_ff @(posedge clk)
+      for (int i = 0; i < D; i++) p2_wd[i] <=
+        {wsel(p2_w0, i, 1'b1, wf0), wsel(p2_w0, i, m0.h, wf0)};
+    // Keep global j skew in *all* paths. The second root reaches column 2
+    // through one explicit hop plus its PE WREG, aligned with legacy column 2.
+    for (genvar i = 0; i < D; i++) begin : g_w
+      otpu_skew #(.W(16), .N(i % CLS + 1)) u_w (.clk, .en(1'b1), .d(p2_wd[i]), .q(p2_root[i]));
+    end
+  end else assign p2_root = '0;
   always_ff @(posedge clk)
-    for (int j = 1; j < MCOLS; j++) wc[j] <= wc[j-1];
+    for (int j = 1; j < MCOLS; j++)
+      wc[j] <= (P2 && p2_mode && j == 2) ? p2_root : wc[j-1];
+  // P4: the high field's weights, slot 2 from column 0 (as the accelerator's), slot 3 from column 2
+  // (as P2's second root), hopping along beside wc
+  logic [D-1:0][15:0] wc2 [MCOLS];
+  logic [D-1:0][15:0] f3_wd, f4_wd, f4_root;
+  if (P4) begin : g_p4_root
+    always_ff @(posedge clk)
+      for (int i = 0; i < D; i++) begin
+        f3_wd[i] <= {wsel(f3_w0, i, 1'b1, wf0), wsel(f3_w0, i, m0.h, wf0)};
+        f4_wd[i] <= {wsel(f4_w0, i, 1'b1, wf0), wsel(f4_w0, i, m0.h, wf0)};
+      end
+    for (genvar i = 0; i < D; i++) begin : g_w
+      otpu_skew #(.W(16), .N(i % CLS)) u_w3 (.clk, .en(1'b1), .d(f3_wd[i]), .q(wc2[0][i]));
+      otpu_skew #(.W(16), .N(i % CLS + 1)) u_w4 (.clk, .en(1'b1), .d(f4_wd[i]), .q(f4_root[i]));
+    end
+    always_ff @(posedge clk)
+      for (int j = 1; j < MCOLS; j++) wc2[j] <= (j == 2) ? f4_root : wc2[j-1];
+  end else begin : g_no_p4_root
+    always_comb for (int j = 0; j < MCOLS; j++) wc2[j] = '0;
+    assign f3_wd = '0; assign f4_wd = '0; assign f4_root = '0;
+  end
   logic [7:0] as_k [MCOLS][D];
   logic signed [23:0] preg [MCOLS][D];                // running sums (the DSPs' P registers;
                                                       // a chain's last: its P, unregistered)
   logic [47:0] pc [MCOLS][D];                         // their cascade outputs
+  logic signed [47:0] pw48 [MCOLS][D];                // P4: the sums, all 48 bits (chain ends)
 `ifndef SYNTHESIS
   bit hi_v;                                           // hi0 and the PEs' selects are loaded
   initial hi_v = 1'b0;
@@ -738,20 +959,49 @@ module otpu_mxu
       // columns past the first register their weights in the DSP (WREG), from the previous
       // column's hop: a copy of wc[j]
       localparam int JW = (j == 0) ? 0 : j - 1;
-      otpu_pe #(.FIRST(i % CLS == 0), .LAST(i % CLS == CLS - 1), .WREG(j != 0)) u_pe (
-        .clk, .en(1'b1), .act(as_k[j][i]), .wlo(wc[JW][i][7:0]), .whi(wc[JW][i][15:8]),
-        .sel(c_hi[j]),
-        .pcin((i % CLS == 0) ? 48'd0 : pc[j][(i % CLS == 0) ? i : i - 1]), .pcout(pc[j][i]),
-        .p(preg[j][i]));
+      if (P4) begin : g_pe4
+        otpu_pe4 #(.FIRST(i % CLS == 0), .LAST(i % CLS == CLS - 1), .WREG(j != 0)) u_pe (
+          .clk, .en(1'b1), .act(as_k[j][i]), .wlo((P2 && p2_mode && j == 2) ? p2_root[i][7:0] : wc[JW][i][7:0]),
+          .whi((P2 && p2_mode && j == 2) ? p2_root[i][15:8] : wc[JW][i][15:8]),
+          .wlo2((j == 2) ? f4_root[i][7:0] : wc2[JW][i][7:0]),
+          .whi2((j == 2) ? f4_root[i][15:8] : wc2[JW][i][15:8]),
+          .sel(c_hi[j]), .pk(p4_mode && !p4i8), .d2(p4i8),
+          .pcin((i % CLS == 0) ? 48'd0 : pc[j][(i % CLS == 0) ? i : i - 1]), .pcout(pc[j][i]),
+          .p(preg[j][i]), .pw(pw48[j][i]));
 `ifndef SYNTHESIS
-      // the DSP's select register is hi0[j] (both are c_hi[j], loaded every cycle)
-      always @(posedge clk) begin
-        if (hi_v && u_pe.selr != hi0[j])
-          $fatal(1, "otpu_mxu: PE %0d.%0d's select %0d is not hi0 %0d", j, i, u_pe.selr, hi0[j]);
-        if (hi_v && j != 0 && {u_pe.whr, u_pe.wlr} != wc[j][i])
-          $fatal(1, "otpu_mxu: PE %0d.%0d's weights are not wc", j, i);
-      end
+`ifndef OTPU_HARD_DSP48E2
+        // The generic PE exposes these registers. DSP48E2 keeps them inside the primitive.
+        // the DSP's select register is hi0[j] (both are c_hi[j], loaded every cycle)
+        always @(posedge clk) begin
+          if (hi_v && u_pe.selr != hi0[j])
+            $fatal(1, "otpu_mxu: PE %0d.%0d's select %0d is not hi0 %0d", j, i, u_pe.selr, hi0[j]);
+          if (hi_v && j != 0 && {u_pe.whr, u_pe.wlr} != wc[j][i])
+            $fatal(1, "otpu_mxu: PE %0d.%0d's weights are not wc", j, i);
+        end
 `endif
+`endif
+      end else begin : g_pe
+        otpu_pe #(.FIRST(i % CLS == 0), .LAST(i % CLS == CLS - 1), .WREG(j != 0)) u_pe (
+          .clk, .en(1'b1), .act(as_k[j][i]), .wlo((P2 && p2_mode && j == 2) ? p2_root[i][7:0] : wc[JW][i][7:0]),
+          .whi((P2 && p2_mode && j == 2) ? p2_root[i][15:8] : wc[JW][i][15:8]),
+          .sel(c_hi[j]),
+          .pcin((i % CLS == 0) ? 48'd0 : pc[j][(i % CLS == 0) ? i : i - 1]), .pcout(pc[j][i]),
+          .p(preg[j][i]));
+        assign pw48[j][i] = 48'(preg[j][i]);
+`ifndef SYNTHESIS
+`ifndef OTPU_HARD_DSP48E2
+        // The generic PE exposes these registers. DSP48E2 keeps them inside the primitive.
+        // the DSP's select register is hi0[j] (both are c_hi[j], loaded every cycle)
+        always @(posedge clk) begin
+          if (hi_v && u_pe.selr != hi0[j])
+            $fatal(1, "otpu_mxu: PE %0d.%0d's select %0d is not hi0 %0d", j, i, u_pe.selr, hi0[j]);
+          if (hi_v && j != 0 && {u_pe.whr, u_pe.wlr} != wc[j][i])
+            $fatal(1, "otpu_mxu: PE %0d.%0d's weights are not wc", j, i);
+        end
+`endif
+`endif
+      end
+
     end
   end
 
@@ -759,17 +1009,34 @@ module otpu_mxu
   // their B (skewed from S2 to the column end's input registers, S0 + CLS + 2 + j), the row's
   // first block at the accumulator's OPMODE register (two cycles later), the row sum in the
   // accumulator CLS + 6 + j edges after S0, deskewed to S0 + LROW
-  logic [MCOLS-1:0][47:0] acc_al;
+  logic [MCOLS-1:0][47:0] acc_al, acc2_al;
   for (genvar j = 0; j < MCOLS; j++) begin : g_col_end
     logic [7:0][23:0] ca, cd;
     logic [7:0][16:0] bmd;
     logic             fst;
     logic [47:0]      acc;
+    // P4: the chain end's low field sext(P[17:0]), else its 24-bit sum
     always_comb
       for (int g = 0; g < 8; g++) begin
-        ca[g] = preg[j][g * CPG * CLS + CLS - 1];
+        ca[g] = (P4 && p4_mode && !p4i8) ? 24'($signed(pw48[j][g * CPG * CLS + CLS - 1][17:0])) :
+                                  preg[j][g * CPG * CLS + CLS - 1];
         cd[g] = (CPG == 2) ? preg[j][(g * CPG + 1) * CLS + CLS - 1] : 24'd0;
       end
+    if (P4) begin : g_hi
+      // the high field P[47:18] + P[17] (P = hi * 2^18 + lo, lo = sext(P[17:0])), its own B
+      logic [7:0][23:0] ch;
+      logic [7:0][16:0] bmd2;
+      logic [47:0]      acc2;
+      always_comb
+        for (int g = 0; g < 8; g++)
+          ch[g] = 24'($signed(pw48[j][g * CLS + CLS - 1][47:18]) +
+                      30'(pw48[j][g * CLS + CLS - 1][17]));
+      otpu_skew #(.W(8 * 17), .N(CLS - 1 + j)) u_bm2 (.clk, .en(1'b1), .d(bm2b[j]), .q(bmd2));
+      otpu_mxce #(.CPG(1)) u_ce2 (.clk, .a(ch), .d('0), .bm(bmd2), .first(fst), .acc(acc2));
+      otpu_skew #(.W(48), .N(MCOLS - 1 - j)) u_dsk2 (.clk, .en(1'b1), .d(acc2), .q(acc2_al[j]));
+    end else begin : g_nhi
+      assign acc2_al[j] = '0;
+    end
     otpu_skew #(.W(8 * 17), .N(CLS - 1 + j)) u_bm (.clk, .en(1'b1), .d(bm2[j]), .q(bmd));
     otpu_skew #(.W(1), .N(CLS + 4 + j)) u_f (.clk, .en(1'b1), .d(m0.v && m0.first), .q(fst));
     otpu_mxce #(.CPG(CPG)) u_ce (.clk, .a(ca), .d(cd), .bm(bmd), .first(fst), .acc);
@@ -778,7 +1045,14 @@ module otpu_mxu
   // the row's last block, PAIR and M at S0 + LROW; Sw and the Sa' from S1
   logic             tl_v, tl_pr;
   logic [7:0]       tl_M;
-  logic [31:0]      tl_sw;
+  logic [31:0]      tl_sw, p2_tl_sw, f3_tl_sw, f4_tl_sw;
+  otpu_skew #(.W(32), .N(LROW - 1)) u_p2_ts (.clk, .en(1'b1), .d(p2_sw1), .q(p2_tl_sw));
+  if (P4) begin : g_p4_ts
+    otpu_skew #(.W(64), .N(LROW - 1)) u_ts34 (.clk, .en(1'b1), .d({f4_sw1, f3_sw1}),
+                                             .q({f4_tl_sw, f3_tl_sw}));
+  end else begin : g_no_p4_ts
+    assign f3_tl_sw = '0; assign f4_tl_sw = '0;
+  end
   logic [MCOLS-1:0][31:0] tl_sa;
   otpu_delay #(.W(1 + 1 + 8), .N(LROW)) u_tl (.clk, .en(1'b1), .d({m0.v && m0.last, pr0, M0}),
                                              .q({tl_v, tl_pr, tl_M}));
@@ -789,7 +1063,7 @@ module otpu_mxu
   logic             rv;
   logic [MCOLS-1:0][47:0] rowi;
   logic [MCOLS-1:0][31:0] rsa;
-  logic [31:0]      rsw;
+  logic [31:0]      rsw, p2_rsw, f3_rsw, f4_rsw;
   always_ff @(posedge clk) begin
     rv <= !rst && tl_v;
     for (int j = 0; j < MCOLS; j++) begin
@@ -801,6 +1075,28 @@ module otpu_mxu
     end
     rsa <= tl_sa;
     rsw <= tl_sw;
+    p2_rsw <= p2_tl_sw;
+    f3_rsw <= f3_tl_sw;
+    f4_rsw <= f4_tl_sw;
+    if (P2 && p2_mode) begin
+      rowi[0] <= acc_al[0] + (tl_pr ? acc_al[1] : 48'd0);
+      rowi[1] <= acc_al[2] + (tl_pr ? acc_al[3] : 48'd0);
+      rsa[1] <= tl_sa[2];
+    end
+    if (P4 && p4_mode && !p4i8) begin
+      rowi[2] <= acc2_al[0] + acc2_al[1];
+      rowi[3] <= acc2_al[2] + acc2_al[3];
+      rsa[2] <= tl_sa[0];
+      rsa[3] <= tl_sa[2];
+    end
+    if (P4 && p4_mode && p4i8) begin           // INT8: a slot a column, no pairs
+      rowi[0] <= acc_al[0];
+      rowi[1] <= acc_al[2];
+      rowi[2] <= acc_al[1];
+      rowi[3] <= acc_al[3];
+      rsa[2] <= tl_sa[1];
+      rsa[3] <= tl_sa[3];
+    end
   end
 
   // ================================================================== result FIFO
@@ -810,7 +1106,7 @@ module otpu_mxu
   // head row and the row after it are registered (rh0, rh1) and the last pop picks the head
   // (rfh). One RAM copy per read address: a single read port each infers as LUT RAM.
   // A row: MCOLS integers, MCOLS Sa', Sw
-  localparam int RW_ = MCOLS * 48 + MCOLS * 32 + 32;
+  localparam int RW_ = MCOLS * 48 + MCOLS * 32 + 32 + (P2 ? 32 : 0) + (P4 ? 64 : 0);
   logic [RFW-1:0] rf_q, rf_t;
   logic [RFW:0]   rf_n;
   logic           rf_hs;                     // the last cycle popped a row
@@ -819,7 +1115,9 @@ module otpu_mxu
   logic [2:0][RW_-1:0] rq;                   // rows rf_q + c, as they are after this cycle
   logic [2:0][RFW-1:0] rf_qc;
   always_comb begin
-    rowp = {rsw, rsa, rowi};
+    if (P4) rowp = {f4_rsw, f3_rsw, p2_rsw, rsw, rsa, rowi};
+    else if (P2) rowp = {p2_rsw, rsw, rsa, rowi};
+    else rowp = {rsw, rsa, rowi};
     for (int c = 0; c < 3; c++) rf_qc[c] = rf_q + RFW'(c);
   end
   // each copy has its own write enable and address (replicas of rv and rf_t): one register
@@ -850,6 +1148,9 @@ module otpu_mxu
   wire [MCOLS-1:0][31:0] rfh_sa = rfh[MCOLS * 48 +: MCOLS * 32];
   wire [31:0]            rfh_sw = rfh[MCOLS * 80 +: 32];
 
+  wire [31:0] rfh_sw2 = P2 ? 32'(rfh >> (MCOLS * 80 + 32)) : rfh_sw;
+  wire [31:0] rfh_sw3 = P4 ? 32'(rfh >> (MCOLS * 80 + 64)) : rfh_sw;
+  wire [31:0] rfh_sw4 = P4 ? 32'(rfh >> (MCOLS * 80 + 96)) : rfh_sw;
   // ================================================================== drain
   // lanes this cycle: results dj .. dj+ncnt-1 of the head row, stopping at a bank conflict
   logic [31:0] drow [MCOLS];                 // replay: dad of the head row's group 0
@@ -913,7 +1214,7 @@ module otpu_mxu
       if (32'(dj) + 32'(k) < MCOLS) begin
         dx_l[k] = rfh_i[MW'(dj) + MW'(k)];
         dsa_l[k] = rfh_sa[MW'(dj) + MW'(k)];
-        dcol_l[k] = 8'(dj) + 8'(k);
+        dcol_l[k] = p2_mode ? 8'd0 : 8'(dj) + 8'(k);
       end
   end
 `ifndef SYNTHESIS
@@ -942,7 +1243,7 @@ module otpu_mxu
   wire [MW:0]      st_mid = dstep(d_rest, c_run);
   wire [MW:0]      st_grp = d_nl ? {h.dfl, h.dnl} : dstep(MW'(MCOLS), c_run);
   wire [NL-1:0]    ln_mid = dlanes(st_mid[MW-1:0]), ln_grp = dlanes(st_grp[MW-1:0]);
-  wire             d_pop = t_gnt && drain_row_done;   // a row leaves the result FIFO
+  assign           d_pop = t_gnt && drain_row_done;   // a row leaves the result FIFO
 `ifndef SYNTHESIS
   always @(posedge clk) if (!rst && rf_n != 0 && rfh != g_rfm[0].m[RFW'(rf_q + RFW'(rf_hs))])
     $fatal(1, "otpu_mxu: registered head row is not row %0d", rf_q + RFW'(rf_hs));
@@ -962,22 +1263,32 @@ module otpu_mxu
   logic [NL-1:0][7:0]  lo_col;
   logic [NL-1:0][47:0] p1_x;
   logic [NL-1:0][31:0] p1_sa;
-  logic [31:0]         p1_sw;
+  logic [NL-1:0][31:0] p1_sw;
   f32_t                lo_y [NL];
   always_ff @(posedge clk)
     if (rst) p1 <= '0;
     else if (t_gnt) begin
       p1.v <= drain_go;
       p1.m <= drain_go ? dln : '0;
+      if (P2 && p2_mode && !p4_mode && p2_di >= p2_lo)
+        for (int k = 0; k < NL; k++) if (32'(dj) + k == 0) p1.m[k] <= 1'b0;
+      // P4: slots 2 / 3 past their rows
+      if (P4 && p4_mode)
+        for (int k = 0; k < NL; k++)
+          if ((32'(dj) + k == 2 && p2_di >= p4_c2) || (32'(dj) + k == 3 && p2_di >= p4_c3))
+            p1.m[k] <= 1'b0;
       p1.ad <= dal;
       p1.col <= dcol_l;
     end
   always_ff @(posedge clk)
     if (t_gnt) begin
-      p1_x <= dx_l; p1_sa <= dsa_l; p1_sw <= rfh_sw;
+      p1_x <= dx_l; p1_sa <= dsa_l; for (int k = 0; k < NL; k++)
+        p1_sw[k] <= (P2 && p2_mode && 32'(dj) + k == 1) ? rfh_sw2 :
+                    (P4 && p4_mode && 32'(dj) + k == 2) ? rfh_sw3 :
+                    (P4 && p4_mode && 32'(dj) + k == 3) ? rfh_sw4 : rfh_sw;
     end
   for (genvar k = 0; k < NL; k++) begin : g_lane
-    otpu_mx_lane #(.LM(LM)) u_l (.clk, .en(t_gnt), .x(p1_x[k]), .sw(p1_sw), .sa(p1_sa[k]),
+    otpu_mx_lane #(.LM(LM)) u_l (.clk, .en(t_gnt), .x(p1_x[k]), .sw(p1_sw[k]), .sa(p1_sa[k]),
                                  .y(lo_y[k]));
   end
   // the picks' addresses and columns in a delay line; their valid and lane bits in reset
@@ -1166,7 +1477,7 @@ module otpu_mxu
     // banks)
     if (al_go) begin
       for (int k = 0; k < LANES; k++) begin
-        if (32'(al_i) + 32'(k) < 32'(c_M)) begin
+        if (32'(al_i) + 32'(k) < (p2_mode ? 32'd1 : 32'(c_M))) begin
           t_ren_c[k] = 1'b1;
           t_raddr_c[k] = c_asa + 32'(al_i) + 32'(k);
         end
@@ -1245,18 +1556,18 @@ module otpu_mxu
         qn = qn + 1;
         if (!cmd_tz) begin
           i_ini  <= 1'b1;
-          i_left <= cmd_total;
+          i_left <= (use_p2 && !use_p4) ? 32'(cmd.w4[15:0] >> 1) * 32'(cmd_KBa) : cmd_total;
           i_KB   <= cmd_KBa;
-          i_rs   <= cmd.w5;
-          i_srs  <= cmd.w7;
-          i_unit <= cmd.flags[0];
-          i_rsc  <= cmd.flags[7] && !cmd.flags[0];
-          i_wf   <= cmd.flags[5:4];
-          i_w4   <= (cmd.flags[5:4] != WF_W8);
+          i_rs   <= icmd.w5;
+          i_srs  <= icmd.w7;
+          i_unit <= icmd.flags[0];
+          i_rsc  <= icmd.flags[7] && !icmd.flags[0];
+          i_wf   <= icmd.flags[5:4];
+          i_w4   <= (icmd.flags[5:4] != WF_W8);
           i_pair <= cmd_pair;
-          i_k0   <= cmd.w4[31:24];
-          row_addr <= cmd.w1; chunk_addr <= cmd.w1;
-          srow_addr <= cmd.w2;
+          i_k0   <= icmd.w4[31:24];
+          row_addr <= icmd.w1; chunk_addr <= icmd.w1;
+          srow_addr <= icmd.w2;
         end
       end
       if (i_ini) begin
@@ -1353,7 +1664,7 @@ module otpu_mxu
           f_rd <= f_head;
           f_rdl <= {FG{f_head}};
           if (!c_unit) s_rd <= s_head;
-        end else if (cdone) begin
+        end else if (cdone && p2_present) begin
           f_rd <= f_rd + 1;
           for (int g = 0; g < FG; g++) f_rdl[g] <= f_rdl[g] + 1;
           if (!c_unit) s_rd <= s_rd + 1;
@@ -1437,7 +1748,7 @@ module otpu_mxu
           for (int j = 0; j < MCOLS; j++)
             if (32'(j) >= 32'(al_i) && 32'(j) < 32'(al_i) + LANES)
               alpha[j] <= t_rdata[$clog2(LANES)'(32'(j) - 32'(al_i))];
-          if (32'(al_i) + LANES >= 32'(c_M)) al_st <= 2'd2;
+          if (32'(al_i) + LANES >= (p2_mode ? 32'd1 : 32'(c_M))) al_st <= 2'd2;
           else begin
             al_i <= al_i + 8'(LANES);
             al_st <= 2'd0;
@@ -1458,7 +1769,7 @@ module otpu_mxu
       rl_nz <= (pop && ck == 0 && !pn) || (rl_nz && !(rows_live == 1 && d_pop));
       // the pop head moves to the next command once the head's chunks have all popped, if the
       // pipeline treats both alike (PAIR, and M under PAIR: pr0, hi0 and M0 are read late)
-      if (!pn && !cl_ld && c_left == 0 && q_n == 2'd2 && n.go && !c_done &&
+      if (!P2 && !pn && !cl_ld && c_left == 0 && q_n == 2'd2 && n.go && !c_done &&
           n.pair == h.pair && (!h.pair || n.M == h.M)) begin
         pnx = 1'b1;
         c_left <= n.total;
@@ -1496,7 +1807,7 @@ module otpu_mxu
         dj <= '0;
         for (int j = 0; j < MCOLS; j++) begin
           logic [31:0] a;
-          a = (start && q_n == 2'd1) ? cmd.w3 + 32'(j) * 32'(cmd.w6[15:0]) : n.out + n.jo[j];
+          a = (start && q_n == 2'd1) ? icmd.w3 + 32'(j) * 32'(icmd.w6[15:0]) : n.out + n.jo[j];
           dad[j] <= a;
           drow[j] <= a;
           if (j < NL) dal[j] <= a;
@@ -1512,7 +1823,7 @@ module otpu_mxu
       if (start && q_n == 0) begin
         for (int j = 0; j < MCOLS; j++) begin
           logic [31:0] a;
-          a = cmd.w3 + 32'(j) * 32'(cmd.w6[15:0]);
+          a = icmd.w3 + 32'(j) * 32'(icmd.w6[15:0]);
           dad[j] <= a;
           drow[j] <= a;
           if (j < NL) dal[j] <= a;
@@ -1666,4 +1977,418 @@ module otpu_skew #(parameter int W = 8, parameter int N = 1) (
     end
     assign q = r[N-1];
   end
+endmodule
+
+// Ordered second prefetch context for P2 (FP4 PAIR or INT8). Each FIFO has
+// DEPTH reserved slots; port A has 128 in-flight tags. K progression belongs
+// to the common consumer, not to this independently backpressured issuer.
+module otpu_mxu_p2_feed
+  import otpu_pkg::*;
+#(parameter int D = 128, DEPTH = 1024, parameter bit FIFO_URAM = 1'b0) (
+  input logic clk, rst, start,
+  input cmd_t cmd,
+  // P4: the slot's first row and rows (ovr), instead of P2's [N/2, N); no rows: not started
+  input logic ovr,
+  input logic [15:0] o_lo, o_nr,
+  input logic pop,
+  output logic ready,
+  output logic [D*8-1:0] w0,
+  output logic [95:0] sr0,
+  output logic [63:0] sr1,
+  output logic a_req, output logic [31:0] a_addr,
+  input logic a_gnt, a_rvalid, input logic [255:0] a_rdata,
+  output logic b_req, output logic [31:0] b_addr,
+  input logic b_gnt, b_rvalid, input logic [D*8-1:0] b_rdata
+);
+  localparam int PW = $clog2(DEPTH), TD = 128;
+  logic unit_w, w4;
+  logic [15:0] adv, bk, sk, sn, bn, nr;
+  logic [7:0] k0;
+  logic [31:0] br, ba, sa, rs, srs;
+  logic b_active, s_active, sw_phase;
+  logic [PW:0] f_count, s_count, b_res, s_res;
+  logic [PW-1:0] ft, fh, st, sh;
+  typedef struct packed { logic sw, w4; logic [4:0] off; } tag_t;
+  tag_t tags[TD], tag;
+  logic [6:0] th, tt;
+  logic [7:0] nt;
+  logic [31:0] sw;
+  logic [159:0] sd, sq;
+  logic scpl;
+  // The old offset was bias + sk * step, evaluated on the request path.
+  // Keep that value beside sk; neither the request nor the RAM latency changes.
+  logic [31:0] scale_bias, scale_offset;
+  wire [31:0] data_addr = sa + scale_offset;
+  assign b_req = !rst && b_active && b_res < DEPTH && b_gnt;
+  assign b_addr = ba >> 2;
+  assign a_req = !rst && s_active && nt < TD &&
+                  (sw_phase || s_res < DEPTH) && a_gnt;
+  assign a_addr = (sw_phase ? sa : data_addr) >> 2;
+  assign tag = tags[th];
+  assign scpl = a_rvalid && !tag.sw;
+  always_comb begin
+    sd = '0;
+    sd[95:64] = sw;
+    if (tag.w4) begin
+      sd[63:0] = {32'd0, a_rdata[tag.off*8 +: 32]};
+      sd[159:96] = {32'd0, a_rdata[(tag.off+4)*8 +: 32]};
+    end else sd[7:0] = a_rdata[tag.off*8 +: 8];
+  end
+  otpu_ram_1r1w #(.W(D*8), .N(DEPTH), .STYLE(FIFO_URAM ? "ultra" : "block")) u_weights (
+    .clk, .we(b_rvalid && !rst), .wa(ft), .wd(b_rdata), .re(1'b1), .ra(fh), .rd(w0));
+  otpu_ram_1r1w #(.W(160), .N(DEPTH), .STYLE(FIFO_URAM ? "ultra" : "block")) u_scales (
+    .clk, .we(scpl && !rst), .wa(st), .wd(sd), .re(1'b1), .ra(sh), .rd(sq));
+  assign sr0 = sq[95:0];
+  assign sr1 = sq[159:96];
+  assign ready = f_count >= adv && (unit_w || s_count >= adv);
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      b_active <= 0; s_active <= 0;
+      ft <= 0; fh <= 0; st <= 0; sh <= 0;
+      f_count <= 0; s_count <= 0; b_res <= 0; s_res <= 0;
+      th <= 0; tt <= 0; nt <= 0;
+      adv <= 0; unit_w <= 0; w4 <= 0;
+    end else begin
+      if (start && !(ovr && o_nr == 0)) begin
+        logic [31:0] lo;
+        lo = ovr ? 32'(o_lo) : 32'(cmd.w4[15:0] >> 1);
+        unit_w <= cmd.flags[0]; w4 <= cmd.flags[5:4] != 0;
+        adv <= cmd.flags[5:4] != 0 ? (16'(cmd.w4[23:16])+1)/2 : 16'(cmd.w4[23:16]);
+        nr <= ovr ? o_nr : cmd.w4[15:0] - 16'(lo);
+        k0 <= cmd.w4[31:24];
+        scale_bias <= cmd.flags[5:4] != 0 ? 32'd8 + 32'(cmd.w4[31:24])*4 :
+                                                        32'd4 + 32'(cmd.w4[31:24]);
+        scale_offset <= cmd.flags[5:4] != 0 ? 32'd8 + 32'(cmd.w4[31:24])*4 :
+                                                          32'd4 + 32'(cmd.w4[31:24]);
+        rs <= cmd.w5; srs <= cmd.w7;
+        br <= cmd.w1 + lo*cmd.w5; ba <= cmd.w1 + lo*cmd.w5;
+        sa <= cmd.w2 + lo*cmd.w7;
+        bk <= 0; sk <= 0; bn <= 0; sn <= 0;
+        b_active <= 1; s_active <= !cmd.flags[0]; sw_phase <= 1;
+      end
+      if (b_req) begin
+        if (bk + 1 == adv) begin
+          bk <= 0; bn <= bn + 1;
+          br <= br + rs; ba <= br + rs;
+          if (bn + 1 == nr) b_active <= 0;
+        end else begin bk <= bk + 1; ba <= ba + D; end
+      end
+      if (a_req) begin
+        tags[tt] <= {sw_phase, w4, sw_phase ? sa[4:0] : data_addr[4:0]};
+        tt <= tt + 1;
+        if (sw_phase) sw_phase <= 0;
+        else if (sk + 1 == adv) begin
+          sk <= 0; scale_offset <= scale_bias;
+          sn <= sn + 1; sa <= sa + srs; sw_phase <= 1;
+          if (sn + 1 == nr) s_active <= 0;
+        end else begin
+          sk <= sk + 1;
+          scale_offset <= sk == 16'hffff ? scale_bias :
+                          scale_offset + (w4 ? 32'd8 : 32'd1);
+        end
+      end
+      if (a_rvalid) begin
+        th <= th + 1;
+        if (tag.sw) sw <= a_rdata[tag.off*8 +: 32];
+      end
+      nt <= nt + 8'(a_req) - 8'(a_rvalid);
+      if (b_rvalid) ft <= ft + 1;
+      if (scpl) st <= st + 1;
+      if (pop) begin fh <= fh + 1; if (!unit_w) sh <= sh + 1; end
+      f_count <= f_count + (b_rvalid ? 1 : 0) - (pop ? 1 : 0);
+      s_count <= s_count + (scpl ? 1 : 0) - ((pop && !unit_w) ? 1 : 0);
+      b_res <= b_res + (b_req ? 1 : 0) - (pop ? 1 : 0);
+      s_res <= s_res + ((a_req && !sw_phase) ? 1 : 0) - ((pop && !unit_w) ? 1 : 0);
+    end
+  end
+`ifndef SYNTHESIS
+  always @(posedge clk) if (!rst) begin
+    if (pop && (f_count == 0 || (!unit_w && s_count == 0))) $fatal(1, "P2 FIFO underflow");
+    if (f_count > DEPTH || s_count > DEPTH || b_res > DEPTH || s_res > DEPTH || nt > TD)
+      $fatal(1, "P2 FIFO overflow");
+    if (start && (b_active || s_active || b_res != 0 || s_res != 0 || nt != 0))
+      $fatal(1, "P2 start before feed drained");
+  end
+`endif
+endmodule
+
+// P4's feeds 3 / 4 straight on the channels' native read ports: otpu_mxu_p2_feed's issuer and
+// consumer side (the same rows, chunks, scale entries, start / pop / ready) without the general
+// otpu_native_dram frontend, whose return reorder buffer this stream does not need. The address
+// map is otpu_native_dram's (CHASH: logical beat b = addr / 64 on channel (b % 2) ^ parity(b / 2),
+// at channel beat b / 2). A chunk (D = 128 bytes, chunk m) is one beat on each channel at
+// channel beat m: the chunk generator queues m to both channels, each issues its half on its own
+// (a scale fetch on one channel delays only that channel's half); each channel issues and returns
+// its reads in order, so channel c's k-th weight return is its half of chunk k: it is written
+// straight into slot k of the channel's RAM.
+// Chunk k is in when both channels have returned k + 1 weight beats; its low half is the beat of
+// channel parity(m) (kept a slot). Scale lines (32 bytes, port A's): in order; a line in the beat
+// of the previous line reuses it, any other fetches its beat (up to NA beats in flight, their
+// data in a small FIFO a channel); scale fetches wait for the accelerator's writes to be out
+// (write_idle) and aflush drops the reused beat, as otpu_native_dram_p2's A side.
+module otpu_mxu_stream_feed
+  import otpu_pkg::*;
+#(parameter int D = 128, DEPTH = 512, parameter bit CHASH = 1'b1, parameter int NA = 16) (
+  input logic clk, rst, start,
+  input cmd_t cmd,
+  input logic ovr,
+  input logic [15:0] o_lo, o_nr,
+  input logic pop,
+  output logic ready,
+  output logic [D*8-1:0] w0,
+  output logic [95:0] sr0,
+  output logic [63:0] sr1,
+  input  logic write_idle,                   // the accelerator's writes are out (scale reads wait)
+  input  logic aflush,                       // drop the reused scale beat
+  output logic rd_idle,                      // no read of this feed in flight
+  output logic [1:0]        n_cvalid,
+  input  logic [1:0]        n_cready,
+  output logic [1:0][24:0]  n_caddr,
+  input  logic [1:0]        n_rvalid,
+  input  logic [1:0][511:0] n_rdata
+);
+  initial if (D != 128) $fatal(1, "otpu_mxu_stream_feed: D 128");
+  localparam int PW = $clog2(DEPTH), TD = 128, NAW = $clog2(NA);
+  localparam int TQ = 2 ** $clog2(DEPTH + NA + 4);  // a channel's reads in flight (tags)
+  function automatic logic chan_of(input logic [31:0] w);   // word address -> channel
+    return w[4] ^ (CHASH && ^w[31:5]);
+  endfunction
+  // ---------------------------------------------------------------- issuer state (as p2_feed)
+  logic unit_w, w4;
+  logic [15:0] adv, bk, sk, sn, bn, nr;
+  logic [31:0] br, ba, sa, rs, srs;
+  logic b_active, s_active, sw_phase;
+  logic [PW:0] s_count, b_res, s_res;
+  logic [PW-1:0] st, sh;
+  typedef struct packed { logic sw, w4; logic [4:0] off; } tag_t;
+  tag_t tags[TD], tag;
+  logic [6:0] th, tt;
+  logic [7:0] nt;
+  logic [31:0] sw;
+  logic [159:0] sd, sq;
+  logic scpl;
+  logic [31:0] scale_bias, scale_offset;
+  wire [31:0] data_addr = sa + scale_offset;
+  // ---------------------------------------------------------------- the A (scale line) side
+  // a_req / a_rvalid / a_rdata as p2_feed's port A: the line holding word a_addr, in order
+  logic a_req, a_take, a_rvalid;
+  logic [31:0] a_addr;
+  logic [255:0] a_rdata;
+  logic [31:0] lb;                           // the last line's beat (word address >> 4)
+  logic lb_v;
+  logic [NAW:0] a_infl;                      // scale beats fetched, not yet taken
+  wire  a_hit  = lb_v && (a_addr >> 4) == lb;
+  wire  a_ch   = chan_of(a_addr);
+  // the scale queue: per line {fetch, half}; the fetch order: the channel of each fetched beat
+  logic [1:0] aq_d, aq_q;
+  logic aq_wv, aq_wr, aq_rv, aq_rr;
+  logic ao_wv, ao_wr, ao_rv, ao_rr, ao_q;
+  otpu_mxu_sq #(.W(2), .DEPTH(64)) u_aq (.clk, .rst(rst || start), .wvalid(aq_wv), .wready(aq_wr),
+    .wdata(aq_d), .rvalid(aq_rv), .rready(aq_rr), .rdata(aq_q));
+  otpu_mxu_sq #(.W(1), .DEPTH(NA)) u_ao (.clk, .rst(rst || start), .wvalid(ao_wv), .wready(ao_wr),
+    .wdata(a_ch), .rvalid(ao_rv), .rready(ao_rr), .rdata(ao_q));
+  // a line is taken: a hit at once, a miss when its channel takes the fetch (A first, then B)
+  wire a_fetch_ok = write_idle && !aflush && n_cready[a_ch] && a_infl < (NAW + 1)'(NA) && ao_wr;
+  assign a_take = a_req && aq_wr && (a_hit || a_fetch_ok);
+  assign aq_wv = a_take;
+  assign aq_d  = {!a_hit, a_addr[3]};
+  assign ao_wv = a_take && !a_hit;
+  // ---------------------------------------------------------------- native issue
+  wire a_iss = a_take && !a_hit;
+  // the chunk generator: chunk m (channel beat) into both channels' queues
+  logic [1:0] cq_wr, cq_rv, cq_rr;
+  logic [1:0][24:0] cq_q;
+  wire b_iss = !rst && b_active && b_res < (PW + 1)'(DEPTH) && &cq_wr;
+  wire [24:0] bm = ba[31:7];                 // the chunk: channel beat
+  for (genvar c = 0; c < 2; c++) begin : g_cq
+    otpu_mxu_sq #(.W(25), .DEPTH(4)) u_cq (.clk, .rst(rst || start), .wvalid(b_iss),
+      .wready(cq_wr[c]), .wdata(bm), .rvalid(cq_rv[c]), .rready(cq_rr[c]), .rdata(cq_q[c]));
+  end
+  // per channel: a scale fetch first, else the queued weight half
+  always_comb begin
+    n_cvalid = '0;
+    n_caddr = '0;
+    cq_rr = '0;
+    for (int c = 0; c < 2; c++)
+      if (a_iss && a_ch == c[0]) begin
+        n_cvalid[c] = 1'b1;
+        n_caddr[c] = a_addr[29:5];
+      end else if (cq_rv[c] && n_cready[c]) begin
+        n_cvalid[c] = 1'b1;
+        n_caddr[c] = cq_q[c];
+        cq_rr[c] = 1'b1;
+      end
+  end
+  // per channel: the read tags (1: scale), the returned weight halves (RAM a channel, slot =
+  // the chunk's order), the scale beats
+  logic [1:0] tg_rv, tg_q;
+  logic [1:0][PW-1:0] wb;                    // next slot a channel's weight return writes
+  logic [1:0][PW:0]   nb;                    // weight beats returned (mod 2 DEPTH)
+  logic [1:0] ad_rv, ad_rr;
+  logic [1:0][511:0] ad_q;
+  logic [1:0][511:0] rq;                     // the RAMs' registered reads
+  logic [PW-1:0] ft, fh;                     // chunks issued (slot of the next), the head
+  logic lowc [DEPTH];                        // a slot's low-half channel
+  logic lowc_r;
+  for (genvar c = 0; c < 2; c++) begin : g_ch
+    otpu_mxu_sq #(.W(1), .DEPTH(TQ)) u_tg (.clk, .rst(rst || start),
+      .wvalid(n_cvalid[c] && n_cready[c]), .wready(), .wdata(a_iss && a_ch == c[0]), .rvalid(tg_rv[c]),
+      .rready(n_rvalid[c]), .rdata(tg_q[c]));
+    otpu_mxu_sq #(.W(512), .DEPTH(NA)) u_ad (.clk, .rst(rst || start),
+      .wvalid(n_rvalid[c] && tg_q[c]), .wready(), .wdata(n_rdata[c]), .rvalid(ad_rv[c]),
+      .rready(ad_rr[c]), .rdata(ad_q[c]));
+    otpu_ram_1r1w #(.W(512), .N(DEPTH), .STYLE("block")) u_w (
+      .clk, .we(n_rvalid[c] && !tg_q[c] && !rst), .wa(wb[c]), .wd(n_rdata[c]), .re(1'b1), .ra(fh),
+      .rd(rq[c]));
+`ifndef SYNTHESIS
+    always @(posedge clk) if (!rst && n_rvalid[c] && !tg_rv[c]) $fatal(1, "stream feed: return without a tag");
+`endif
+  end
+  always_ff @(posedge clk) begin
+    if (b_iss) lowc[ft] <= CHASH && ^ba[31:7];
+    lowc_r <= lowc[fh];
+  end
+  // the chunk at fh: low half from channel lowc
+  assign w0 = lowc_r ? {rq[0], rq[1]} : {rq[1], rq[0]};
+  // ---------------------------------------------------------------- scale lines out, in order
+  logic [511:0] cur;                         // the beat of the lines being given
+  wire  need_f = aq_rv && aq_q[1];
+  assign ao_rr  = aq_rv && need_f && ao_rv && ad_rv[ao_q];
+  assign ad_rr  = ao_rr ? (2'b01 << ao_q) : 2'b00;
+  assign aq_rr  = aq_rv && (!need_f || ao_rr);
+  always_ff @(posedge clk) begin
+    a_rvalid <= !rst && aq_rr;
+    if (ao_rr) cur <= ad_q[ao_q];
+  end
+  // a fetched beat enters cur at the edge its line leaves (a_rvalid), a reused one is cur already
+  logic a_half;
+  always_ff @(posedge clk) if (aq_rr) a_half <= aq_q[0];
+  assign a_rdata = a_half ? cur[511:256] : cur[255:0];
+  // ---------------------------------------------------------------- the scale entries (p2_feed)
+  assign a_req = !rst && s_active && nt < TD && (sw_phase || s_res < (PW + 1)'(DEPTH));
+  assign a_addr = (sw_phase ? sa : data_addr) >> 2;
+  assign tag = tags[th];
+  assign scpl = a_rvalid && !tag.sw;
+  always_comb begin
+    sd = '0;
+    sd[95:64] = sw;
+    if (tag.w4) begin
+      sd[63:0] = {32'd0, a_rdata[tag.off*8 +: 32]};
+      sd[159:96] = {32'd0, a_rdata[(tag.off+4)*8 +: 32]};
+    end else sd[7:0] = a_rdata[tag.off*8 +: 8];
+  end
+  otpu_ram_1r1w #(.W(160), .N(DEPTH), .STYLE("block")) u_scales (
+    .clk, .we(scpl && !rst), .wa(st), .wd(sd), .re(1'b1), .ra(sh), .rd(sq));
+  assign sr0 = sq[95:0];
+  assign sr1 = sq[159:96];
+  // chunks in: both channels' weight returns past the head
+  logic [PW:0] f_count;
+  wire  [PW:0] dn = nb[0] - nb[1];           // (the channels are within DEPTH of each other)
+  wire  [PW:0] nmin = dn[PW] ? nb[0] : nb[1];
+  assign ready = f_count >= (PW + 1)'(adv) && (unit_w || s_count >= (PW + 1)'(adv));
+  logic [PW:0] popped;
+  always_comb f_count = nmin - popped;
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      b_active <= 0; s_active <= 0;
+      st <= 0; sh <= 0; ft <= 0; fh <= 0; wb <= '0; nb <= '0; popped <= 0;
+      s_count <= 0; b_res <= 0; s_res <= 0;
+      th <= 0; tt <= 0; nt <= 0;
+      adv <= 0; unit_w <= 0; w4 <= 0; lb_v <= 0; a_infl <= 0;
+    end else begin
+      if (start && !(ovr && o_nr == 0)) begin
+        logic [31:0] lo;
+        lo = ovr ? 32'(o_lo) : 32'(cmd.w4[15:0] >> 1);
+        unit_w <= cmd.flags[0]; w4 <= cmd.flags[5:4] != 0;
+        adv <= cmd.flags[5:4] != 0 ? (16'(cmd.w4[23:16])+1)/2 : 16'(cmd.w4[23:16]);
+        nr <= ovr ? o_nr : cmd.w4[15:0] - 16'(lo);
+        scale_bias <= cmd.flags[5:4] != 0 ? 32'd8 + 32'(cmd.w4[31:24])*4 :
+                                            32'd4 + 32'(cmd.w4[31:24]);
+        scale_offset <= cmd.flags[5:4] != 0 ? 32'd8 + 32'(cmd.w4[31:24])*4 :
+                                              32'd4 + 32'(cmd.w4[31:24]);
+        rs <= cmd.w5; srs <= cmd.w7;
+        br <= cmd.w1 + lo*cmd.w5; ba <= cmd.w1 + lo*cmd.w5;
+        sa <= cmd.w2 + lo*cmd.w7;
+        bk <= 0; sk <= 0; bn <= 0; sn <= 0;
+        b_active <= 1; s_active <= !cmd.flags[0]; sw_phase <= 1;
+      end
+      if (b_iss) begin
+        ft <= ft + 1'b1;
+        if (bk + 1 == adv) begin
+          bk <= 0; bn <= bn + 1;
+          br <= br + rs; ba <= br + rs;
+          if (bn + 1 == nr) b_active <= 0;
+        end else begin bk <= bk + 1; ba <= ba + D; end
+      end
+      if (a_take) begin
+        tags[tt] <= {sw_phase, w4, sw_phase ? sa[4:0] : data_addr[4:0]};
+        tt <= tt + 1;
+        if (sw_phase) sw_phase <= 0;
+        else if (sk + 1 == adv) begin
+          sk <= 0; scale_offset <= scale_bias;
+          sn <= sn + 1; sa <= sa + srs; sw_phase <= 1;
+          if (sn + 1 == nr) s_active <= 0;
+        end else begin
+          sk <= sk + 1;
+          scale_offset <= sk == 16'hffff ? scale_bias : scale_offset + (w4 ? 32'd8 : 32'd1);
+        end
+      end
+      // the reused beat: a line's beat once taken; dropped by aflush or while writes are out
+      if (aflush || !write_idle) lb_v <= 1'b0;
+      else if (a_take) begin lb <= a_addr >> 4; lb_v <= 1'b1; end
+      a_infl <= a_infl + (NAW + 1)'(a_iss) - (NAW + 1)'(ao_rr);
+      if (a_rvalid) begin
+        th <= th + 1;
+        if (tag.sw) sw <= a_rdata[tag.off*8 +: 32];
+      end
+      nt <= nt + 8'(a_take) - 8'(a_rvalid);
+      for (int c = 0; c < 2; c++)
+        if (n_rvalid[c] && !tg_q[c]) begin wb[c] <= wb[c] + 1'b1; nb[c] <= nb[c] + 1'b1; end
+      if (scpl) st <= st + 1;
+      if (pop) begin fh <= fh + 1; popped <= popped + 1'b1; if (!unit_w) sh <= sh + 1; end
+      s_count <= s_count + (scpl ? 1 : 0) - ((pop && !unit_w) ? 1 : 0);
+      b_res <= b_res + (b_iss ? 1 : 0) - (pop ? 1 : 0);
+      s_res <= s_res + ((a_take && !sw_phase) ? 1 : 0) - ((pop && !unit_w) ? 1 : 0);
+    end
+  end
+  assign rd_idle = !b_active && !s_active && !cq_rv[0] && !cq_rv[1] && !tg_rv[0] && !tg_rv[1] &&
+                   !aq_rv && nt == 0;
+`ifndef SYNTHESIS
+  always @(posedge clk) if (!rst) begin
+    if (pop && (f_count == 0 || (!unit_w && s_count == 0))) $fatal(1, "stream feed: FIFO underflow");
+    if (start && (b_active || s_active || b_res != 0 || s_res != 0 || nt != 0))
+      $fatal(1, "stream feed: start before drained");
+  end
+`endif
+endmodule
+
+// Synchronous FIFO, first-word fall-through, distributed RAM (otpu_mxu_stream_feed's queues; the
+// MXU's own copy of the shell's otpu_sfifo, RO = 0, so the MXU's file list needs no shell file)
+module otpu_mxu_sq #(
+  parameter int W = 8,
+  parameter int DEPTH = 16
+) (
+  input  logic         clk,
+  input  logic         rst,
+  input  logic         wvalid,
+  output logic         wready,
+  input  logic [W-1:0] wdata,
+  output logic         rvalid,
+  input  logic         rready,
+  output logic [W-1:0] rdata
+);
+  localparam int AW = $clog2(DEPTH);
+  (* ram_style = "distributed" *) logic [W-1:0] mem [DEPTH];
+  logic [AW:0] wp, rp;
+  always_ff @(posedge clk) begin
+    if (rst) begin wp <= '0; rp <= '0; end
+    else begin
+      if (wvalid && wready) wp <= wp + 1'b1;
+      if (rvalid && rready) rp <= rp + 1'b1;
+    end
+  end
+  always_ff @(posedge clk) if (wvalid && wready) mem[wp[AW-1:0]] <= wdata;
+  assign wready = (wp - rp) != (AW + 1)'(DEPTH);
+  assign rvalid = wp != rp;
+  assign rdata  = mem[rp[AW-1:0]];
 endmodule

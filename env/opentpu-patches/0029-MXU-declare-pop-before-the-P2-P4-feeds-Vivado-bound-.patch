@@ -1,0 +1,97 @@
+diff --git a/rtl/mxu/otpu_mxu.sv b/rtl/mxu/otpu_mxu.sv
+index b68bc0bb..86fbeae1 100644
+--- a/rtl/mxu/otpu_mxu.sv
++++ b/rtl/mxu/otpu_mxu.sv
+@@ -168,6 +168,12 @@ module otpu_mxu
+     $fatal(1, "otpu_mxu: P4 needs P2 and one chain a group");
+   initial if (P2 && (MCOLS != 4 || D != 128))
+     $fatal(1, "otpu_mxu: P2 requires D128/MCOLS4");
++  // Declared ahead of their use: inside the feeds' generate blocks a name not yet declared
++  // in the module is an implicit net of that block (IEEE 1800 6.10). Vivado bound .pop to an
++  // undriven g_p2_feed.pop (Synth 8-3848: the P2 FIFOs never popped, board M1 wrong 13.11.2026);
++  // the simulator resolved it to the module's pop, so simulation passed
++  logic pop, last_k, d_pop;
++  logic [1:0] p4v0, p4v1;                   // P4: slots 2 / 3 in the block at S0 / S1
+   logic p2_ready;
+   logic [D*8-1:0] p2_w0;
+   logic [95:0] p2_sr0;
+@@ -448,7 +454,7 @@ module otpu_mxu
+   logic        cl_ld;
+   logic [RFW:0] rows_live;                  // the head's rows popped (first block), not drained
+   logic [RFW:0] rows_p;                     // the pop head's, while it is not the head
+-  wire last_k   = (ck + 1 == c_KBa);
++  assign last_k = (ck + 1 == c_KBa);
+   wire last_g   = (cg + 1 == p_G);          // the row's last group: its pops free FIFO entries
+   wire more     = p_act && (c_left != 0);
+   // the chunk of advance ck (4-bit without PAIR: two advances a chunk) and whether the advance
+@@ -468,7 +474,7 @@ module otpu_mxu
+   wire row_in   = (!p2_mode || p2_ready) &&
+                   (!p4_mode || ((f3_ready || !p4_pr2) && (f4_ready || !p4_pr3))) && (!p2_present || cg != 0 ||
+                   (32'(f_count) >= 32'(c_rch) && (c_unit || 32'(s_count) >= 32'(c_rch))));
+-  wire pop      = more && f_av && (c_unit || s_av) &&
++  assign pop    = more && f_av && (c_unit || s_av) &&
+                   (ck != 0 || (row_in && (RFW+2)'(rows_live) + (RFW+2)'(rows_p) < (RFW+2)'(RF)));
+   wire fpop     = pop && last_g && cdone && p2_present;
+ `ifndef SYNTHESIS
+@@ -790,7 +796,6 @@ module otpu_mxu
+   // the low block: the advance's half (4-bit without PAIR) or the entry's low block
+   wire [63:0] blo0 = (w40 && !pr0 && m0.h) ? sr1 : sr0[63:0];
+   bdec_t dlo1, dhi1, p2_dlo1, p2_dhi1, f3_dlo1, f3_dhi1, f4_dlo1, f4_dhi1;
+-  logic [1:0] p4v0, p4v1;                   // P4: slots 2 / 3 in the block at S0 / S1
+   logic  vlo1, vhi1;
+   logic [MCOLS-1:0][3:0][7:0] da1;
+   logic [MCOLS-1:0] hi1;
+@@ -1232,7 +1237,7 @@ module otpu_mxu
+   wire [MW:0]      st_mid = dstep(d_rest, c_run);
+   wire [MW:0]      st_grp = d_nl ? {h.dfl, h.dnl} : dstep(MW'(MCOLS), c_run);
+   wire [NL-1:0]    ln_mid = dlanes(st_mid[MW-1:0]), ln_grp = dlanes(st_grp[MW-1:0]);
+-  wire             d_pop = t_gnt && drain_row_done;   // a row leaves the result FIFO
++  assign           d_pop = t_gnt && drain_row_done;   // a row leaves the result FIFO
+ `ifndef SYNTHESIS
+   always @(posedge clk) if (!rst && rf_n != 0 && rfh != g_rfm[0].m[RFW'(rf_q + RFW'(rf_hs))])
+     $fatal(1, "otpu_mxu: registered head row is not row %0d", rf_q + RFW'(rf_hs));
+diff --git a/tests/test_rtl_implicit_nets.py b/tests/test_rtl_implicit_nets.py
+new file mode 100644
+index 00000000..47d20959
+--- /dev/null
++++ b/tests/test_rtl_implicit_nets.py
+@@ -0,0 +1,39 @@
++"""No implicit nets in the MXU (P2 / P4 feeds).
++
++A name used in a port connection inside a generate block before the module declares it is an
++implicit net of that block (IEEE 1800 6.10). Verilator resolves it to the module's signal, Vivado
++creates an undriven net (Synth 8-3848): g_p2_feed.pop was 0 on the board, the P2 FIFOs never
++popped and every M1 MM was wrong (13.11.2026), while all simulations passed. slang reports such
++nets (-Wimplicit-net); this test fails on any. slang: $OTPU_SLANG, PATH, or the workspace's
++oss-cad-suite.
++"""
++import os
++import shutil
++import subprocess
++from pathlib import Path
++
++import pytest
++
++ROOT = Path(__file__).resolve().parents[1]
++RTL = ROOT / 'rtl'
++FILES = ['top/otpu_pkg.sv', 'vpu/otpu_fp.sv', 'vpu/otpu_fpipe.sv', 'mxu/otpu_mxu.sv',
++         'tech/generic/otpu_tech_dsp.sv', 'tech/generic/otpu_tech_ram.sv', 'shell/otpu_afifo.sv']
++
++
++def slang():
++    cand = [os.environ.get('OTPU_SLANG'), shutil.which('slang')]
++    cand += [str(p / 'external/oss-cad-suite/dist/bin/slang') for p in ROOT.parents]
++    for c in cand:
++        if c and Path(c).is_file():
++            return c
++    pytest.fail('slang not found: set OTPU_SLANG (oss-cad-suite)')
++
++
++@pytest.mark.parametrize('params', [[], ['-GP2=1'], ['-GP2=1', '-GP4=1']])
++def test_mxu_no_implicit_nets(params):
++    r = subprocess.run([slang(), '--top', 'otpu_mxu', *params, '-Wno-multiple-always-assigns',
++                        '-Wimplicit-net', '-Werror=implicit-net', *FILES],
++                       cwd=RTL, capture_output=True, text=True, timeout=600)
++    out = r.stdout + r.stderr
++    bad = [l for l in out.splitlines() if 'implicit net' in l or ' error: ' in l]
++    assert r.returncode == 0 and not bad, '\n'.join(bad) or out[-4000:]

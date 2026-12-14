@@ -1,0 +1,5 @@
+board: S=4 D=128 MCOLS=4 core 200.0 MHz, peak 819.2 GOPS int8 (2048 MAC/cycle)
+M=  1 N=2048 K=2048:      6063 cycles      30.3 us   276.7 GOPS (33.8% of peak)  effective weights 138.36 GB/s  card==ISA True  rel.err 0.0118  runs [6105, 6063, 6063]  [15 s]
+M=  4 N=2048 K=2048:     14369 cycles      71.8 us   467.0 GOPS (57.0% of peak)  effective weights 58.38 GB/s  card==ISA True  rel.err 0.0112  runs [14369, 14421, 14370]  [15 s]
+M=  8 N=2048 K=2048:     27492 cycles     137.5 us   488.2 GOPS (59.6% of peak)  effective weights 30.51 GB/s  card==ISA True  rel.err 0.0112  runs [27492, 27536, 27525]  [15 s]
+M= 16 N=2048 K=2048:     53740 cycles     268.7 us   499.5 GOPS (61.0% of peak)  effective weights 15.61 GB/s  card==ISA True  rel.err 0.0115  runs [53740, 53796, 53741]  [15 s]

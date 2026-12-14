@@ -1,0 +1,350 @@
+diff --git a/rtl/mxu/otpu_mxu.sv b/rtl/mxu/otpu_mxu.sv
+index 852222ad..fcb87f2d 100644
+--- a/rtl/mxu/otpu_mxu.sv
++++ b/rtl/mxu/otpu_mxu.sv
+@@ -1804,8 +1804,10 @@ module otpu_mxu_p2_feed
+   logic [31:0] sw;
+   logic [159:0] sd, sq;
+   logic scpl;
+-  wire [31:0] data_addr = sa + (w4 ? 32'd8 + 32'(k0)*4 + 32'(sk)*8 :
+-                                                         32'd4 + 32'(k0) + 32'(sk));
++  // The old offset was bias + sk * step, evaluated on the request path.
++  // Keep that value beside sk; neither the request nor the RAM latency changes.
++  logic [31:0] scale_bias, scale_offset;
++  wire [31:0] data_addr = sa + scale_offset;
+   assign b_req = !rst && b_active && b_res < DEPTH && b_gnt;
+   assign b_addr = ba >> 2;
+   assign a_req = !rst && s_active && nt < TD &&
+@@ -1843,6 +1845,10 @@ module otpu_mxu_p2_feed
+         adv <= cmd.flags[5:4] != 0 ? (16'(cmd.w4[23:16])+1)/2 : 16'(cmd.w4[23:16]);
+         nr <= cmd.w4[15:0] - 16'(lo);
+         k0 <= cmd.w4[31:24];
++        scale_bias <= cmd.flags[5:4] != 0 ? 32'd8 + 32'(cmd.w4[31:24])*4 :
++                                                        32'd4 + 32'(cmd.w4[31:24]);
++        scale_offset <= cmd.flags[5:4] != 0 ? 32'd8 + 32'(cmd.w4[31:24])*4 :
++                                                          32'd4 + 32'(cmd.w4[31:24]);
+         rs <= cmd.w5; srs <= cmd.w7;
+         br <= cmd.w1 + lo*cmd.w5; ba <= cmd.w1 + lo*cmd.w5;
+         sa <= cmd.w2 + lo*cmd.w7;
+@@ -1861,9 +1867,14 @@ module otpu_mxu_p2_feed
+         tt <= tt + 1;
+         if (sw_phase) sw_phase <= 0;
+         else if (sk + 1 == adv) begin
+-          sk <= 0; sn <= sn + 1; sa <= sa + srs; sw_phase <= 1;
++          sk <= 0; scale_offset <= scale_bias;
++          sn <= sn + 1; sa <= sa + srs; sw_phase <= 1;
+           if (sn + 1 == nr) s_active <= 0;
+-        end else sk <= sk + 1;
++        end else begin
++          sk <= sk + 1;
++          scale_offset <= sk == 16'hffff ? scale_bias :
++                          scale_offset + (w4 ? 32'd8 : 32'd1);
++        end
+       end
+       if (a_rvalid) begin
+         th <= th + 1;
+diff --git a/rtl/seq/otpu_seq.sv b/rtl/seq/otpu_seq.sv
+index 0d0138d5..91bd95fc 100644
+--- a/rtl/seq/otpu_seq.sv
++++ b/rtl/seq/otpu_seq.sv
+@@ -81,7 +81,8 @@ module otpu_seq
+   localparam int RW = $clog2(NROW);
+   initial if (D % 32 != 0) $fatal(1, "otpu_seq: D must be a multiple of 32");
+   logic [D*8-1:0] irow;           // the RAM output: the row holding fa
+-  logic [255:0]   ir;             // the instruction at pc
++  (* max_fanout = 32 *) logic [255:0]   ir;             // the instruction at pc
++  logic [31:0]    ir_skip;        // iw[1] + 1, captured beside ir; modulo 2^32
+   logic           ir_v;           // ir is valid (0 only in the first cycle after reset)
+   logic [31:0]    fa, fa_d;       // the pc R moves to next; its next value
+   logic [31:0]    fa_n;           // fa's next value when it moves (the RAM address)
+@@ -366,10 +367,10 @@ module otpu_seq
+   endfunction
+ 
+   // window
+-  logic [WIN-1:0]  sv;                       // slot valid (dispatched, not completed)
++  (* max_fanout = 32 *) logic [WIN-1:0]  sv;                       // slot valid (dispatched, not completed)
+   logic [WIN-1:0]  older [WIN];              // older[i][j]: slot j was dispatched before slot i
+   logic [NUNITS-1:0] soh [WIN];              // the slot's unit, one-hot
+-  logic [WIN-1:0]  sstarted, sready;
++  (* max_fanout = 32 *) logic [WIN-1:0]  sstarted, sready;
+   logic [WIN-1:0]  sdep [WIN];               // sdep[i][j]: slot i waits for slot j
+   logic [WIN-1:0]  sdepd [WIN];              // the DRAM part of sdep (MXU stream start)
+   logic [WIN-1:0]  srel;                     // MXU: released
+@@ -393,6 +394,7 @@ module otpu_seq
+     if (rst) ir_v <= 1'b0;
+     else if (ld) begin
+       ir <= irow[256 * (fa % IPR) +: 256];
++      ir_skip <= irow[256 * (fa % IPR) + 32 +: 32] + 32'd1;
+       ir_v <= 1'b1;
+     end
+   end
+@@ -706,7 +708,7 @@ module otpu_seq
+     lp_a = rv(ra);
+     lp_z = (lp_a ^ iw[2]) == ((lp_a | iw[2]) << 1);
+     if (rst) fa_n = '0;
+-    else if (ir_v && op == OP_LOOP && !lp) fa_n = lp_z ? pc + 1 + iw[1] : pc + 1;
++    else if (ir_v && op == OP_LOOP && !lp) fa_n = lp_z ? pc + ir_skip : pc + 1;
+     else fa_n = succ;
+     fe = rst || (ir_v && op == OP_LOOP && !lp && !stopping && !halted && !rl_wait) || ld;
+     fa_d = fe ? fa_n : fa;
+diff --git a/tools/check_core_feed.py b/tools/check_core_feed.py
+new file mode 100644
+index 00000000..714c1551
+--- /dev/null
++++ b/tools/check_core_feed.py
+@@ -0,0 +1,62 @@
++#!/usr/bin/env python3
++"""P2 feed miter: random backpressure, format/row boundaries, aborts and 16-bit sk wrap."""
++import argparse,subprocess,sys
++from pathlib import Path
++ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT))
++from opentpu import rtlsim
++from check_core_timing import memory
++
++def main():
++ p=argparse.ArgumentParser(description=__doc__);p.add_argument('--out',required=True,type=Path)
++ p.add_argument('--baseline',default='c16a0f7cc303fa2cf0eac5be24b4f27720f59759');a=p.parse_args()
++ out=a.out.resolve();out.mkdir(parents=True,exist_ok=True)
++ old=subprocess.check_output(['git','-C',str(ROOT),'show',a.baseline+':rtl/mxu/otpu_mxu.sv'],text=True)
++ ref=out/'feed_ref.sv';ref.write_text('module otpu_mxu_p2_feed_ref'+old.split('module otpu_mxu_p2_feed',1)[1])
++ tb='''`timescale 1ns/1ps
++module tb_core_feed;
++ import otpu_pkg::*;
++ logic clk=0,rst=1,start=0,pop;always #2.5 clk=~clk;
++ cmd_t cmd='0;
++ logic ready[2],ar[2],br[2],ag,bg,av=0,bv=0;
++ logic [31:0] aa[2],ba[2];logic [255:0] ad;logic [1023:0] bd,w[2];
++ logic [95:0] s0[2];logic [63:0] s1[2];
++ logic [31:0] rnd=32'h712fda98;int cyc=0,runs=0,wraps=0;
++ otpu_mxu_p2_feed #(.DEPTH(16)) dut(.clk,.rst,.start,.cmd,.pop,.ready(ready[0]),.w0(w[0]),.sr0(s0[0]),.sr1(s1[0]),
++ .a_req(ar[0]),.a_addr(aa[0]),.a_gnt(ag),.a_rvalid(av),.a_rdata(ad),.b_req(br[0]),.b_addr(ba[0]),.b_gnt(bg),.b_rvalid(bv),.b_rdata(bd));
++ otpu_mxu_p2_feed_ref #(.DEPTH(16)) refdut(.clk,.rst,.start,.cmd,.pop,.ready(ready[1]),.w0(w[1]),.sr0(s0[1]),.sr1(s1[1]),
++ .a_req(ar[1]),.a_addr(aa[1]),.a_gnt(ag),.a_rvalid(av),.a_rdata(ad),.b_req(br[1]),.b_addr(ba[1]),.b_gnt(bg),.b_rvalid(bv),.b_rdata(bd));
++ assign ag=rnd[3];assign bg=rnd[7];
++ assign pop=!rst && dut.f_count!=0 && (dut.unit_w || dut.s_count!=0) && rnd[0];
++ always @(posedge clk) begin
++   cyc<=cyc+1;rnd<={rnd[30:0],rnd[31]^rnd[21]^rnd[1]^rnd[0]};
++   av<=!rst && ar[0];bv<=!rst && br[0];ad<={8{rnd}};bd<={32{rnd}};
++   if(!rst && ar[0] && !dut.sw_phase && dut.sk==16'hffff) wraps<=wraps+1;
++ end
++ always @(negedge clk) if(!rst) begin
++   if({ready[0],ar[0],br[0]}!=={ready[1],ar[1],br[1]}) $fatal(1,"handshakes cycle %0d",cyc);
++   if(ar[0] && aa[0]!==aa[1]) $fatal(1,"a_addr cycle %0d %h %h",cyc,aa[0],aa[1]);
++   if(br[0] && ba[0]!==ba[1]) $fatal(1,"b_addr cycle %0d",cyc);
++   if(pop && {w[0],s0[0],s1[0]}!=={w[1],s0[1],s1[1]}) $fatal(1,"data cycle %0d",cyc);
++   if(dut.s_active && dut.scale_offset !== (dut.w4 ? 32'd8+32'(dut.k0)*4+32'(dut.sk)*8 : 32'd4+32'(dut.k0)+32'(dut.sk)))
++     $fatal(1,"offset invariant cycle %0d",cyc);
++ end
++ initial begin
++   for(int fmt=0;fmt<2;fmt++) for(int k=0;k<5;k++) for(int off=0;off<3;off++) begin
++     rst=1;repeat(4) @(negedge clk);
++     cmd='0;cmd.w1=32'hfffffff1;cmd.w2=32'hfffffffd;cmd.w5=133;cmd.w7=37;
++     cmd.flags=fmt ? 8'h10 : 0;cmd.w4={8'(off==0 ? 0 : off==1 ? 127 : 255),8'(k==0 ? 0 : k==1 ? 1 : k==2 ? 2 : k==3 ? 17 : 255),16'd7};
++     rst=0;start=1;@(negedge clk);start=0;
++     repeat(k==0 ? 350000 : 10000) @(negedge clk);
++     runs++;
++   end
++   if(wraps<6) $fatal(1,"16-bit wrap not exercised %0d",wraps);
++   $display("PASS feed runs=%0d cycles=%0d sk_wraps=%0d",runs,cyc,wraps);$finish;
++ end
++endmodule
++'''
++ path=out/'tb_core_feed.sv';path.write_text(tb)
++ rtlsim.VFLAGS=['--binary','--timing','-j','1','-O1','-CFLAGS','-O1','-Wno-fatal','-Wno-WIDTHEXPAND','-Wno-WIDTHTRUNC']
++ src=[ROOT/'rtl/vpu/otpu_fp.sv',ROOT/'rtl/top/otpu_pkg.sv',ROOT/'rtl/tech/generic/otpu_tech_ram.sv',ROOT/'rtl/mxu/otpu_mxu.sv',ref,path]
++ memory();exe=rtlsim.build('tb_core_feed',src)
++ memory();r=rtlsim.run_sim([exe],timeout=300);print(r.stdout,r.stderr,flush=True);assert r.returncode==0
++if __name__=='__main__':main()
+diff --git a/tools/check_core_seq.py b/tools/check_core_seq.py
+new file mode 100644
+index 00000000..9e712fc2
+--- /dev/null
++++ b/tools/check_core_seq.py
+@@ -0,0 +1,86 @@
++#!/usr/bin/env python3
++"""Directed LOOP/reset/hold equivalence miter against pre-change sequencer, Verilator -j1."""
++import argparse,subprocess,sys,json
++from pathlib import Path
++import numpy as np
++ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT))
++from opentpu import isa as I,rtlsim
++from check_core_timing import memory
++
++def main():
++ p=argparse.ArgumentParser(description=__doc__);p.add_argument('--out',required=True,type=Path)
++ p.add_argument('--baseline',default='c16a0f7cc303fa2cf0eac5be24b4f27720f59759');a=p.parse_args()
++ out=a.out.resolve();out.mkdir(parents=True,exist_ok=True)
++ old=subprocess.check_output(['git','-C',str(ROOT),'show',a.baseline+':rtl/seq/otpu_seq.sv'],text=True)
++ ref=out/'otpu_seq_ref.sv';ref.write_text(old.replace('module otpu_seq\n','module otpu_seq_ref\n'))
++ prog=[]
++ for rep in range(20):
++  prog += [I.li(1,0xffffffff),I.loop(3,1,rcount=1),I.li(2,0xbad),I.li(3,0xbad),I.nop(),
++           I.loop(1,3),I.addi(4,4,1),I.loop(4,2),I.loop(1,3),I.addi(5,5,7),I.bar(),I.nop(),
++           I.loop(1,1),I.addi(6,6,0xffffffff),I.li(7,0xfffffff0),I.addi(7,7,16),I.nop()]
++ prog += [I.halt()]
++ words=I.assemble(prog).ravel(); words=np.pad(words,(0,(-len(words))%32))
++ (out/'program.hex').write_text('\n'.join(f'{int(w):08x}' for w in words)+'\n')
++ tb='''`timescale 1ns/1ps
++module tb_core_seq;
++ import otpu_pkg::*;
++ parameter int D=128, WIN=16;
++ logic clk=0,rst=1; always #2.5 clk=~clk;
++ cmd_t uc[2][NUNITS]; logic [NUNITS-1:0] us[2],urdy,udone;
++ logic ur[2],h[2],err[2],ch[2]; logic [31:0] ic[2],ca[2],cn[2];seq_ev_t ev[2];
++ logic [31:0] ri[8]='{default:0}; logic im_we=0;logic [31:0] im_row=0;
++ logic [D*8-1:0] im_data=0;
++ logic [31:0] code[8192]; string dir;int cyc=0,passes=0;logic [31:0] rnd=32'hfa917;
++ otpu_seq #(.D(D),.WIN(WIN),.IMEM_WORDS(8192)) dut (
++ .clk,.rst,.ucmd(uc[0]),.ustart(us[0]),.urel(ur[0]),.urdy,.udone,.halted(h[0]),.error(err[0]),
++ .icount(ic[0]),.ev(ev[0]),.rinit(ri),.rl_v(1'b0),.rl_val('0),.ch_req(ch[0]),.ch_addr(ca[0]),.ch_n(cn[0]),
++ .im_we,.im_row,.im_data,.sc_we(1'b0),.sc_row('0),.sc_data('0));
++ otpu_seq_ref #(.D(D),.WIN(WIN),.IMEM_WORDS(8192)) refdut (
++ .clk,.rst,.ucmd(uc[1]),.ustart(us[1]),.urel(ur[1]),.urdy,.udone,.halted(h[1]),.error(err[1]),
++ .icount(ic[1]),.ev(ev[1]),.rinit(ri),.rl_v(1'b0),.rl_val('0),.ch_req(ch[1]),.ch_addr(ca[1]),.ch_n(cn[1]),
++ .im_we,.im_row,.im_data,.sc_we(1'b0),.sc_row('0),.sc_data('0));
++ always @(posedge clk) begin
++   cyc<=cyc+1;rnd<={rnd[30:0],rnd[31]^rnd[21]^rnd[1]^rnd[0]};
++   urdy<=rnd[NUNITS-1:0];udone<=rst ? '0 : us[0];
++ end
++ always @(negedge clk) if(!rst) begin
++   if({us[0],ur[0],h[0],err[0],ic[0],ev[0],ch[0]} !== {us[1],ur[1],h[1],err[1],ic[1],ev[1],ch[1]})
++      $fatal(1,"seq output mismatch cycle %0d",cyc);
++   if(dut.pc!==refdut.pc || dut.fa!==refdut.fa || dut.ir!==refdut.ir || dut.sp!==refdut.sp)
++      $fatal(1,"seq state mismatch cycle %0d",cyc);
++   if(dut.ir_v && dut.ir_skip !== dut.iw[1]+32'd1) $fatal(1,"skip invariant");
++   for(int u=0;u<NUNITS;u++) if(us[0][u] && uc[0][u]!==uc[1][u]) $fatal(1,"command mismatch");
++   for(int r=0;r<16;r++) if(dut.R[r]!==refdut.R[r]) $fatal(1,"register mismatch");
++   if(err[0] || cyc>40000) $fatal(1,"error/timeout");
++ end
++ initial begin
++   if(!$value$plusargs("dir=%s",dir)) $fatal(1,"dir");
++   $readmemh({dir,"/program.hex"},code);
++   for(int run=0;run<3;run++) begin
++     rst=1;repeat(4) @(negedge clk);
++     for(int row=0;row<NWORDS/(D/4);row++) begin
++       im_we=1;im_row=row;
++       for(int w=0;w<D/4;w++) im_data[w*32+:32]=code[row*(D/4)+w];
++       @(negedge clk);
++     end
++     im_we=0;rst=0;
++     if(run<2) repeat(71+run*117) @(negedge clk); // abort while LOOP/dispatch is live
++     else begin
++       wait(h[0]);@(negedge clk);
++       if(dut.R[2]!==0 || dut.R[3]!==0 || dut.R[4]!==60 || dut.R[5]!==840 || dut.R[6]!==32'hffffffec)
++         $fatal(1,"directed final registers");
++     end
++   end
++   $display("PASS sequencer D=%0d WIN=%0d cycles=%0d resets=3",D,WIN,cyc);$finish;
++ end
++endmodule
++'''.replace('NWORDS',str(len(words)))
++ path=out/'tb_core_seq.sv';path.write_text(tb)
++ rtlsim.VFLAGS=['--binary','--timing','-j','1','-O1','-CFLAGS','-O1','-Wno-fatal','-Wno-WIDTHEXPAND','-Wno-WIDTHTRUNC']
++ src=[ROOT/'rtl/top/otpu_pkg.sv',ROOT/'rtl/tech/generic/otpu_tech_ram.sv',ROOT/'rtl/seq/otpu_seq.sv',ref,path]
++ for d,win in [(32,16),(128,16),(128,32)]:
++  memory();exe=rtlsim.build('tb_core_seq',src,dict(D=d,WIN=win))
++  memory();r=rtlsim.run_sim([exe,'+boot',f'+dir={out}'],timeout=180)
++  (out/f'd{d}_w{win}.log').write_text(r.stdout+r.stderr)
++  print(r.stdout,r.stderr,flush=True);assert r.returncode==0
++if __name__=='__main__':main()
+diff --git a/tools/check_core_timing.py b/tools/check_core_timing.py
+new file mode 100644
+index 00000000..9f92648f
+--- /dev/null
++++ b/tools/check_core_timing.py
+@@ -0,0 +1,95 @@
++#!/usr/bin/env python3
++"""Cycle-by-cycle native slice/ISA comparison against a pinned pre-change RTL commit.
++Run with --project /path/to/Hog/worktree --out /path/to/evidence.
++All Verilator builds use make -j1; free -g is checked before each build/run.
++"""
++import argparse, hashlib, importlib.util, json, subprocess, sys, time
++from pathlib import Path
++import numpy as np
++ROOT=Path(__file__).resolve().parents[1]
++sys.path.insert(0,str(ROOT))
++from opentpu import rtlsim
++
++def memory():
++    while True:
++        s=subprocess.check_output(['free','-g'],text=True); print(s,flush=True)
++        if int(next(l for l in s.splitlines() if l.startswith('Mem:')).split()[-1])>=12:return
++        time.sleep(30)
++
++def main():
++    p=argparse.ArgumentParser(description=__doc__)
++    p.add_argument('--project',type=Path,required=True);p.add_argument('--out',type=Path,required=True)
++    p.add_argument('--baseline',default='c16a0f7cc303fa2cf0eac5be24b4f27720f59759')
++    a=p.parse_args();a.out=a.out.resolve();a.out.mkdir(parents=True,exist_ok=True)
++    sim=a.project.resolve()/'vcu128_otpu/sim/hbm';sys.path.insert(0,str(sim))
++    import os
++    os.environ['P2_LIBRARY']=str(ROOT)
++    os.environ['OTPU_TEST_URAM']='1'
++    from test_slice_native import exercise_kernel
++    rtlsim.VFLAGS=['--binary','--timing','-j','1','-O1','-CFLAGS','-O1','-Wno-fatal','-Wno-WIDTHEXPAND','-Wno-WIDTHTRUNC']
++    # Observe every cycle; gate payloads by valid so unobservable idle bus values are excluded.
++    # Full payloads are printed, not compressed checksums. Compare files byte-for-byte.
++    tb=(sim/'tb_slice_native.sv').read_text()
++    trace='''
++  integer trace_fd;
++  initial begin
++    wait(dir != "");
++    trace_fd=$fopen({dir,"/cycle.trace"},"w");
++  end
++  always @(negedge clk) if(trace_fd != 0 && !sys_rst) begin
++    $fwrite(trace_fd,"%0d %h %h %h %h %h %h %h %h %h %h %h %h %h %h\\n",
++      cycles,rst,halted,error,wait_to,ld_busy,icount,ar,br,ag,bg,av,bv,
++      dut.u_seq.ustart,dut.u_seq.urel);
++    for(int x=0;x<2;x++) begin
++      if(ar[x]) $fwrite(trace_fd,"A%0d %h\\n",x,aa[x]);
++      if(br[x]) $fwrite(trace_fd,"B%0d %h\\n",x,ba[x]);
++      if(av[x]) $fwrite(trace_fd,"a%0d %h\\n",x,ad[x]);
++      if(bv[x]) $fwrite(trace_fd,"b%0d %h\\n",x,bd[x]);
++    end
++    if(b_we && br[0]) $fwrite(trace_fd,"W %h %h\\n",b_wmask,b_wdata);
++    if(sw_req) $fwrite(trace_fd,"SW %h %h %h\\n",sw_addr,sw_wdata,sw_be);
++    $fwrite(trace_fd,"C %h %h\\n",cwen,cren);
++    for(int l=0;l<L;l++) begin
++      if(cwen[l]) $fwrite(trace_fd,"CW %h %h\\n",cwa[l],cwd[l]);
++      if(cren[0][l]) $fwrite(trace_fd,"CR %h %h\\n",cra[0][l],crd[0][l]);
++    end
++    for(int u=0;u<NUNITS;u++)
++      if(dut.u_seq.ustart[u]) $fwrite(trace_fd,"U%0d %h\\n",u,dut.u_seq.ucmd[u]);
++  end
++'''
++    path=a.out/'tb_slice_native.sv';path.write_text(tb.replace('endmodule',trace+'\nendmodule'))
++    sources=[ROOT/'rtl'/s for s in rtlsim.RTL_SOURCES+['shell/otpu_afifo.sv','shell/otpu_mem_ch.sv']]
++    sources += [sim.parents[1]/'src/hbm/otpu_hbm_port.sv',sim/'tb_memch_hbm_p2.sv',path]
++    old=[]
++    for src in sources:
++        if src in [ROOT/'rtl/seq/otpu_seq.sv',ROOT/'rtl/mxu/otpu_mxu.sv']:
++            dst=a.out/'baseline'/src.relative_to(ROOT);dst.parent.mkdir(parents=True,exist_ok=True)
++            dst.write_bytes(subprocess.check_output(['git','-C',str(ROOT),'show',f'{a.baseline}:{src.relative_to(ROOT)}']))
++            old.append(dst)
++        else:old.append(src)
++    params=dict(URAM=1,P2=1,OOO=1,BOARD_UARCH=1)
++    executables=[]
++    for name,src in [('baseline',old),('candidate',sources)]:
++        memory();print('BUILD',name,flush=True)
++        executables.append(rtlsim.build('tb_slice_native',src,params))
++    records=[]
++    cases=[dict(fmt=fmt,n=n,kb=kb,m=m,lat=lat,stall=stall,coherence=coh,mixed=mix)
++      for fmt,n,kb,m,lat,stall,coh,mix in [
++        ('fp4',64,8,1,40,0,False,False),('int8',64,8,1,200,40,False,False),
++        ('fp4',17,5,2,80,20,False,False),('int8',17,5,4,150,40,False,False),
++        ('int8',3,3,1,200,40,True,False),('fp4',17,5,1,80,40,False,True),
++        ('int8',17,5,1,150,40,False,True),('fp4',1,3,1,80,20,False,False)]]
++    for i,case in enumerate(cases):
++        results=[]; traces=[]
++        for name,exe in zip(['baseline','candidate'],executables):
++            memory();print('RUN',i,name,case,flush=True)
++            dest=a.out/f'case_{i}'/name
++            results.append(exercise_kernel((1,exe),dest,**case,board_uarch=True))
++            traces.append((dest/'cycle.trace').read_bytes())
++        assert results[0]==results[1],(i,results)
++        assert traces[0]==traces[1],f'cycle trace mismatch case {i}'
++        rec=dict(case=i,**results[1],trace_sha256=hashlib.sha256(traces[1]).hexdigest(),trace_lines=traces[1].count(b'\n'),exact=True)
++        records.append(rec);print('EXACT',json.dumps(rec),flush=True)
++        (a.out/'results.json').write_text(json.dumps(records,indent=2)+'\n')
++    print('PASS 8 baseline/candidate pairs, ISA exact and cycle trace identical',flush=True)
++if __name__=='__main__':main()

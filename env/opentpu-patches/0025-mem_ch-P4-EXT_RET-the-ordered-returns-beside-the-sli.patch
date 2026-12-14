@@ -1,0 +1,184 @@
+diff --git a/rtl/shell/otpu_mem_ch.sv b/rtl/shell/otpu_mem_ch.sv
+index 03129eba..564f5439 100644
+--- a/rtl/shell/otpu_mem_ch.sv
++++ b/rtl/shell/otpu_mem_ch.sv
+@@ -1461,7 +1461,14 @@ module otpu_mem_ch_p4 #(
+   parameter int PC_GRAN = 0,
+   parameter bit PC_XOR = 1'b1,
+   parameter int NL = 4,
+-  localparam int LW = $clog2(NL)
++  // EXT_RET: the accelerator's and the contexts' ordered returns (their otpu_mem_return) outside,
++  // in the slices' SLR (otpu_mem_ret4): out go the lanes' returns tagged with their master (er_*,
++  // with c_rdata_data) and the issues with their lane (ei_*), uclk, and the holds; back come the
++  // returns' pop counts (ep_g, gray, clk). Credits from issues minus pops (late pops: fewer
++  // credits). XDMA's return and the read-modify-write stay here.
++  parameter bit EXT_RET = 1'b0,
++  localparam int LW = $clog2(NL),
++  localparam int KDWP = $clog2(NRC + 2)
+ ) (
+   // S4 P4 (stage 2: HBM AXI at 450 MHz, otpu_hbm_port LANES). As otpu_mem_ch_p2 -- the accelerator
+   // context n (reads, writes, read-modify-writes) and XDMA beside it, unchanged -- with NRC
+@@ -1526,7 +1533,16 @@ module otpu_mem_ch_p4 #(
+   output logic [NL-1:0][511:0] c_wdata_data,
+   output logic [NL-1:0][63:0] c_wdata_we,
+   input  logic [NL-1:0]   c_rdata_valid,  // every lane independent, each in its command order
+-  input  logic [NL-1:0][511:0] c_rdata_data
++  input  logic [NL-1:0][511:0] c_rdata_data,
++  // EXT_RET (unused otherwise)
++  output logic [NL-1:0]            er_v,       // lane l returns master er_k's beat (uclk)
++  output logic [NL-1:0][KDWP-1:0]  er_k,       //   0 the accelerator, 2 + i context i
++  output logic [NRC:0]             ei_v,       // master m (0 accelerator, 1 + i context i) issued
++  output logic [NRC:0][LW-1:0]     ei_lane,    //   on lane ei_lane[m] (uclk)
++  output logic                     e_hold,     // the accelerator side's hold (uclk)
++  output logic                     e_hs,       // ... as seen in clk (the returns' read reset)
++  output logic                     e_crst,     // the accelerator side's reset (clk)
++  input  logic [NRC:0][15:0]       ep_g        // pops of master m's return, gray (clk)
+ );
+   localparam int QW = 26;                  // command: {write, beat[24:0]}
+   localparam int DW = 577;                 // write data: {partial, byte enables[63:0], data[511:0]}
+@@ -1637,10 +1653,14 @@ module otpu_mem_ch_p4 #(
+   otpu_afifo #(.W(DW), .DEPTH(32), .BRAM(PAYLOAD_BRAM)) u_ad (.wclk(clk), .wrst(a_hs2), .wvalid(ad_wv), .wready(ad_wr),
+     .wdata(ad_wd), .wslot('0), .wcommit(), .wused(unused_ad), .rclk(uclk), .rrst(a_hold),
+     .rvalid(ad_rv), .rready(ad_rr), .rdata(ad_rd), .rused());
+-  otpu_mem_return #(.DEPTH(ARD),.BRAM(PAYLOAD_BRAM),.NB(NL)) u_ar (
+-    .wclk(uclk),.wrst(a_hold),.issue(a_rgo),.port_(tp),.ready(ar_wr),.used(ar_used),
+-    .valid(ret_a),.data(c_rdata_data),.rclk(clk),.rrst(a_hs2),.rready(ar_rr),
+-    .rvalid(ar_rv),.rdata(ar_rd));
++  if (!EXT_RET) begin : g_ar
++    otpu_mem_return #(.DEPTH(ARD),.BRAM(PAYLOAD_BRAM),.NB(NL)) u_ar (
++      .wclk(uclk),.wrst(a_hold),.issue(a_rgo),.port_(tp),.ready(ar_wr),.used(ar_used),
++      .valid(ret_a),.data(c_rdata_data),.rclk(clk),.rrst(a_hs2),.rready(ar_rr),
++      .rvalid(ar_rv),.rdata(ar_rd));
++  end else begin : g_ar_ext
++    assign ar_wr = 1'b1; assign ar_used = '0; assign ar_rv = 1'b0; assign ar_rd = '0;
++  end
+   otpu_afifo #(.W(QW), .DEPTH(XQD), .RWR(1'b1)) u_xq (.wclk(xclk), .wrst(x_hs2), .wvalid(xq_wv),
+     .wready(xq_wr), .wdata(xq_wd), .wslot('0), .wcommit(), .wused(unused_xq), .rclk(uclk),
+     .rrst(x_hold), .rvalid(xq_rv), .rready(xq_rr), .rdata(xq_rd), .rused(xq_used));
+@@ -1677,16 +1697,59 @@ module otpu_mem_ch_p4 #(
+         .wvalid(c_disp[i] && c_lane[i] == LW'(l)), .wready(lq_wr[i][l]), .wdata(c_addr[i]),
+         .rvalid(lq_v[i][l]), .rready(c_gol[i][l]), .rdata(lq_d[i][l]));
+     end
+-    otpu_mem_return #(.DEPTH(ARD),.BRAM(PAYLOAD_BRAM),.NB(NL)) u_a2r (
+-      .wclk(uclk),.wrst(a_hold),.issue(c_disp[i]),.port_(c_lane[i]),.ready(c_rok[i]),.used(),
+-      .valid(ret_c[i]),.data(c_rdata_data),.rclk(clk),.rrst(a_hs2),.rready(1'b1),
+-      .rvalid(rv_c),.rdata(rd_c));
++    if (!EXT_RET) begin : g_a2r
++      otpu_mem_return #(.DEPTH(ARD),.BRAM(PAYLOAD_BRAM),.NB(NL)) u_a2r (
++        .wclk(uclk),.wrst(a_hold),.issue(c_disp[i]),.port_(c_lane[i]),.ready(c_rok[i]),.used(),
++        .valid(ret_c[i]),.data(c_rdata_data),.rclk(clk),.rrst(a_hs2),.rready(1'b1),
++        .rvalid(rv_c),.rdata(rd_c));
++    end else begin : g_a2r_ext
++      assign c_rok[i] = ext_ok[1 + i];
++      assign rv_c = 1'b0; assign rd_c = '0;
++    end
+     always_ff @(posedge clk) begin
+       n2_rvalid[i] <= rv_c && !a_crst;
+       n2_rdata[i]  <= rd_c;
+     end
+   end
+ 
++  // EXT_RET: credits from this side's issues minus the remote returns' pops (gray, synchronized
++  // here: late, so never more credit than room); a master's count restarts with the hold. A stale
++  // pop count (ahead of the issues across a hold) reads negative: no credit until it restarts.
++  logic [NRC:0] ext_ok;
++  if (EXT_RET) begin : g_ext
++    logic [NRC:0][15:0] icnt, pcnt, used;
++    (* ASYNC_REG = "TRUE" *) logic [NRC:0][15:0] ep_s1, ep_s2;
++    logic [NRC:0] iv;
++    assign iv = {c_disp, a_rgo};
++    always_ff @(posedge uclk) begin
++      ep_s1 <= ep_g; ep_s2 <= ep_s1;
++      for (int m = 0; m <= NRC; m++) begin
++        pcnt[m] <= g2b(ep_s2[m]);
++        if (a_hold) icnt[m] <= '0; else icnt[m] <= icnt[m] + 16'(iv[m]);
++        ext_ok[m] <= !used[m][15] && used[m] <= 16'(ARD - 3);
++      end
++    end
++    for (genvar m = 0; m <= NRC; m++) begin : g_u
++      assign used[m] = icnt[m] - pcnt[m];
++    end
++    for (genvar l = 0; l < NL; l++) begin : g_er
++      logic any_c;
++      always_comb begin
++        any_c = 1'b0;
++        for (int i = 0; i < NRC; i++) any_c |= ret_c[i][l];
++      end
++      assign er_v[l] = ret_a[l] || any_c;
++      assign er_k[l] = tg_rd[l][TW-2 -: KDW];
++    end
++    assign ei_v = iv;
++    assign ei_lane = {c_lane, tp};
++  end else begin : g_no_ext
++    assign ext_ok = '0; assign er_v = '0; assign er_k = '0; assign ei_v = '0; assign ei_lane = '0;
++  end
++  assign e_hold = a_hold;
++  assign e_hs   = a_hs2;
++  assign e_crst = a_crst;
++
+   // ================================================================ accelerator side (clk)
+   assign n_cready = !a_crst && aq_wr;
+   assign aq_wv    = n_cvalid && n_cready;
+@@ -1836,7 +1899,7 @@ module otpu_mem_ch_p4 #(
+   logic [ASW-1:0] a_seq;
+   logic [XSW-1:0] x_seq;
+   always_ff @(posedge uclk) begin
+-    a_rok <= (a_pend + ar_used) <= AOW'(ARD - 2);
++    a_rok <= EXT_RET ? ext_ok[0] : (a_pend + ar_used) <= AOW'(ARD - 2);
+     x_rok <= (x_pend + xr_used) <= XOW'(XRD - 2);
+   end
+ 
+@@ -2141,3 +2204,53 @@ module otpu_mem_return #(parameter int DEPTH=256, parameter bit BRAM=1, paramete
+   always @(posedge wclk) if(!wrst && issue && !ready) $fatal(1,"P2 read credits exhausted");
+ `endif
+ endmodule
++
++// otpu_mem_ch_p4 EXT_RET's ordered returns, placed beside the slice (across the SLRs from the
++// channel): one otpu_mem_return a master (0 the accelerator, 1 + i context i), written in uclk from
++// the lanes' tagged returns and the masters' issues (both carried over by the platform's SLR
++// crossing, issues ahead of their data by the memory's latency), read in clk; the pops counted
++// (gray) back to the channel's credits. hold / hs / crst: the channel's e_hold / e_hs / e_crst
++// carried over (the same reset protocol as otpu_mem_ch_p4's own returns).
++module otpu_mem_ret4 #(
++  parameter int NRC = 3, parameter int NL = 4, parameter int ARD = 256, parameter bit BRAM = 1'b1,
++  localparam int KW = $clog2(NRC + 2), localparam int LW = $clog2(NL)
++) (
++  input  logic                    uclk,
++  input  logic                    hold,
++  input  logic [NRC:0]            iv,
++  input  logic [NRC:0][LW-1:0]    il,
++  input  logic [NL-1:0]           rv,
++  input  logic [NL-1:0][KW-1:0]   rk,
++  input  logic [NL-1:0][511:0]    rd,
++  input  logic                    clk,
++  input  logic                    hs,
++  input  logic                    crst,
++  output logic                    n_rvalid,
++  output logic [511:0]            n_rdata,
++  output logic [NRC-1:0]          n2_rvalid,
++  output logic [NRC-1:0][511:0]   n2_rdata,
++  output logic [NRC:0][15:0]      pop_g
++);
++  for (genvar m = 0; m <= NRC; m++) begin : g_m
++    localparam logic [KW-1:0] K = (m == 0) ? KW'(0) : KW'(m + 1);
++    logic [NL-1:0] vm;
++    logic          v, ready;
++    logic [511:0]  d;
++    logic [15:0]   cnt;
++    for (genvar l = 0; l < NL; l++) begin : g_l
++      assign vm[l] = rv[l] && rk[l] == K && !hold;
++    end
++    otpu_mem_return #(.DEPTH(ARD),.BRAM(BRAM),.NB(NL)) u_r (
++      .wclk(uclk),.wrst(hold),.issue(iv[m]),.port_(il[m]),.ready(ready),.used(),
++      .valid(vm),.data(rd),.rclk(clk),.rrst(hs),.rready(1'b1),.rvalid(v),.rdata(d));
++    always_ff @(posedge clk) begin
++      if (hs) cnt <= '0; else cnt <= cnt + 16'(v);
++      pop_g[m] <= cnt ^ (cnt >> 1);
++    end
++    if (m == 0) begin : g_a
++      always_ff @(posedge clk) begin n_rvalid <= v && !crst; n_rdata <= d; end
++    end else begin : g_c
++      always_ff @(posedge clk) begin n2_rvalid[m-1] <= v && !crst; n2_rdata[m-1] <= d; end
++    end
++  end
++endmodule

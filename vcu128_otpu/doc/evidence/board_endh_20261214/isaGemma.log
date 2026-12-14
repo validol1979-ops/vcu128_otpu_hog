@@ -1,0 +1,6 @@
+loading gemma-4-E4B-it onto openTPU (isa) ...
+weights: int8, head int8
+config: S=4 D=128 MCOLS=4 LANES=8 ACT_BLOCKS=128 ACT_ROWS=4 PAIR+DSTEP+STREAM, DRAM 2048 MiB, hash f83fc219
+loaded in 65.8 s (the image built and cached in 62.8 s)
+The capital of France is **Paris**.
+[TTFT 62.72s; prefill 16 tokens, 0.26 tok/s; decode 8 tokens, 0.09 tok/s; context 24/2048]

@@ -1,0 +1,16 @@
+diff --git a/rtl/shell/otpu_afifo.sv b/rtl/shell/otpu_afifo.sv
+index 644272f0..fbaf1022 100644
+--- a/rtl/shell/otpu_afifo.sv
++++ b/rtl/shell/otpu_afifo.sv
+@@ -49,7 +49,9 @@ module otpu_afifo #(
+   localparam int AW = $clog2(DEPTH);
+   initial if (DEPTH != (1 << AW) || DEPTH < 4) $fatal(1, "otpu_afifo: DEPTH must be a power of two >= 4");
+ 
+-  localparam string RAM_STYLE = BRAM ? "block" : "distributed";
++  // untyped: Vivado 2024.2 rejects a string-typed parameter in an attribute (Synth 8-281);
++  // the memory stays at module scope so constraints still find */mem_reg*
++  localparam RAM_STYLE = BRAM ? "block" : "distributed";
+   (* ram_style = RAM_STYLE *) logic [W-1:0] mem [DEPTH];
+   logic [AW:0] wbin, wgray, rbin, rgray;
+   (* ASYNC_REG = "TRUE" *) logic [AW:0] rgray_w1, rgray_w2;   // read pointer, in wclk
+

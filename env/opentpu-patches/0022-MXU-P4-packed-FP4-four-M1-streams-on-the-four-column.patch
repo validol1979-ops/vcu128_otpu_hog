@@ -1,0 +1,1234 @@
+diff --git a/rtl/mxu/otpu_mxu.sv b/rtl/mxu/otpu_mxu.sv
+index fcb87f2d..7145bd3a 100644
+--- a/rtl/mxu/otpu_mxu.sv
++++ b/rtl/mxu/otpu_mxu.sv
+@@ -55,6 +55,10 @@ module otpu_mxu
+   parameter int CL    = 16,      // products per cascade chain (at most D/8)
+   parameter int E     = 0,       // epilogue lanes (0: MCOLS / 2, at least 1; more than MCOLS: MCOLS)
+   parameter bit P2    = 1'b0, // experimental two-root M1 feed; ISA geometry stays MCOLS4
++  // P4 (needs P2): FP4 PAIR M1 as four streams on the same four columns, two products a DSP
++  // (otpu_pe4: the low field slots 0 / 1, the high field slots 2 / 3), a second column end per
++  // column for the high field; other commands as with P2
++  parameter bit P4    = 1'b0,
+   parameter bit FIFO_URAM = 1'b0, // both synchronous weight/scale contexts; never CDC
+   parameter int SID   = 0
+ ) (
+@@ -101,6 +105,15 @@ module otpu_mxu
+   output logic [31:0] b2_addr,
+   input logic b2_gnt, b2_rvalid,
+   input logic [D*8-1:0] b2_rdata,
++  // P4's third and fourth ordered feeds (slots 2, 3); tied off without P4
++  output logic [1:0]          a34_req,
++  output logic [1:0][31:0]    a34_addr,
++  input  logic [1:0]          a34_gnt, a34_rvalid,
++  input  logic [1:0][255:0]   a34_rdata,
++  output logic [1:0]          b34_req,
++  output logic [1:0][31:0]    b34_addr,
++  input  logic [1:0]          b34_gnt, b34_rvalid,
++  input  logic [1:0][D*8-1:0] b34_rdata,
+   // TMEM (read port for ACC, write port)
+   output logic [LANES-1:0]        t_ren,
+   output logic [LANES-1:0][31:0]  t_raddr,
+@@ -119,10 +132,20 @@ module otpu_mxu
+                 cmd.w4[15:0] >= 2 && cmd.w4[23:16] != 0 && !cmd.flags[2] &&
+                 (!cmd.flags[7] || cmd.flags[0]) &&
+                 (cmd.flags[5:4] == 0 || (cmd.flags[5:4] == 2 && cmd.flags[6]));
++  // P4: FP4 PAIR M1 with N >= 4 as four slots of q = ceil(N/4) rows, slot e from row e * q: slots
++  // 0 and 1 have q rows, 2 and 3 q or fewer (possibly none). Internally M = 4 and ors = q, so the
++  // drain writes slot e's row n at out + n + e * q: the MM's own row e * q + n.
++  wire use_p4 = P4 && use_p2 && cmd.flags[5:4] == 2 && cmd.flags[6] && cmd.w4[15:0] >= 4;
++  wire [15:0] p4_q  = (cmd.w4[15:0] + 16'd3) >> 2;
++  wire [15:0] p4_n2 = (cmd.w4[15:0] <= 16'(2 * p4_q)) ? 16'd0 :
++                      (cmd.w4[15:0] - 16'(2 * p4_q) < p4_q) ? cmd.w4[15:0] - 16'(2 * p4_q) : p4_q;
++  wire [15:0] p4_n3 = (cmd.w4[15:0] <= 16'(3 * p4_q)) ? 16'd0 : cmd.w4[15:0] - 16'(3 * p4_q);
+   cmd_t icmd;
+-  logic p2_mode;
+-  logic [15:0] p2_lo, p2_pi, p2_di;
+-  wire p2_present = !p2_mode || p2_pi < p2_lo;
++  logic p2_mode, p4_mode;
++  logic [15:0] p2_lo, p2_pi, p2_di, p4_c2, p4_c3;
++  // the accelerator's own stream (P2: the shorter slot 0) present in this step; P4: always
++  wire p2_present = !p2_mode || p4_mode || p2_pi < p2_lo;
++  wire p4_pr2 = p2_pi < p4_c2, p4_pr3 = p2_pi < p4_c3;   // P4 slots 2 / 3 in this pop step
+   always_comb begin
+     icmd = cmd;
+     if (use_p2) begin
+@@ -130,7 +153,14 @@ module otpu_mxu
+       icmd.w6[23:16] = 8'd2;
+       icmd.w6[15:0] = cmd.w4[15:0] >> 1;
+     end
++    if (use_p4) begin
++      icmd.w4[15:0] = p4_q;
++      icmd.w6[23:16] = 8'd4;
++      icmd.w6[15:0] = p4_q;
++    end
+   end
++  initial if (P4 && (!P2 || D / 8 / ((D / 8 < CL) ? D / 8 : CL) != 1))
++    $fatal(1, "otpu_mxu: P4 needs P2 and one chain a group");
+   initial if (P2 && (MCOLS != 4 || D != 128))
+     $fatal(1, "otpu_mxu: P2 requires D128/MCOLS4");
+   logic p2_ready;
+@@ -139,7 +169,7 @@ module otpu_mxu
+   logic [63:0] p2_sr1;
+   if (P2) begin : g_p2_feed
+     otpu_mxu_p2_feed #(.D(D), .DEPTH(DEPTH), .FIFO_URAM(FIFO_URAM)) feed (
+-      .clk, .rst, .start(start && use_p2), .cmd,
++      .clk, .rst, .start(start && use_p2), .cmd, .ovr(use_p4), .o_lo(p4_q), .o_nr(p4_q),
+       .pop(pop && p2_mode), .ready(p2_ready), .w0(p2_w0), .sr0(p2_sr0), .sr1(p2_sr1),
+       .a_req(a2_req), .a_addr(a2_addr), .a_gnt(a2_gnt), .a_rvalid(a2_rvalid), .a_rdata(a2_rdata),
+       .b_req(b2_req), .b_addr(b2_addr), .b_gnt(b2_gnt), .b_rvalid(b2_rvalid), .b_rdata(b2_rdata));
+@@ -147,13 +177,37 @@ module otpu_mxu
+     assign a2_req = 0; assign b2_req = 0; assign a2_addr = 0; assign b2_addr = 0;
+     assign p2_ready = 1; assign p2_w0 = '0; assign p2_sr0 = '0; assign p2_sr1 = '0;
+   end
++  logic f3_ready, f4_ready;
++  logic [D*8-1:0] f3_w0, f4_w0;
++  logic [95:0] f3_sr0, f4_sr0;
++  logic [63:0] f3_sr1, f4_sr1;
++  if (P4) begin : g_p4_feed
++    otpu_mxu_p2_feed #(.D(D), .DEPTH(DEPTH), .FIFO_URAM(FIFO_URAM)) feed3 (
++      .clk, .rst, .start(start && use_p4), .cmd, .ovr(1'b1), .o_lo(16'(2 * p4_q)), .o_nr(p4_n2),
++      .pop(pop && p4_mode && p4_pr2), .ready(f3_ready), .w0(f3_w0), .sr0(f3_sr0), .sr1(f3_sr1),
++      .a_req(a34_req[0]), .a_addr(a34_addr[0]), .a_gnt(a34_gnt[0]), .a_rvalid(a34_rvalid[0]),
++      .a_rdata(a34_rdata[0]), .b_req(b34_req[0]), .b_addr(b34_addr[0]), .b_gnt(b34_gnt[0]),
++      .b_rvalid(b34_rvalid[0]), .b_rdata(b34_rdata[0]));
++    otpu_mxu_p2_feed #(.D(D), .DEPTH(DEPTH), .FIFO_URAM(FIFO_URAM)) feed4 (
++      .clk, .rst, .start(start && use_p4), .cmd, .ovr(1'b1), .o_lo(16'(3 * p4_q)), .o_nr(p4_n3),
++      .pop(pop && p4_mode && p4_pr3), .ready(f4_ready), .w0(f4_w0), .sr0(f4_sr0), .sr1(f4_sr1),
++      .a_req(a34_req[1]), .a_addr(a34_addr[1]), .a_gnt(a34_gnt[1]), .a_rvalid(a34_rvalid[1]),
++      .a_rdata(a34_rdata[1]), .b_req(b34_req[1]), .b_addr(b34_addr[1]), .b_gnt(b34_gnt[1]),
++      .b_rvalid(b34_rvalid[1]), .b_rdata(b34_rdata[1]));
++  end else begin : g_no_p4
++    assign a34_req = '0; assign b34_req = '0; assign a34_addr = '0; assign b34_addr = '0;
++    assign f3_ready = 1'b1; assign f4_ready = 1'b1;
++    assign f3_w0 = '0; assign f4_w0 = '0; assign f3_sr0 = '0; assign f4_sr0 = '0;
++    assign f3_sr1 = '0; assign f4_sr1 = '0;
++  end
+   // Drain barrier: with P2 enabled there is one accepted MM at a time. A new
+   // start cannot change the roots/late PE selects while an old command drains.
+   always_ff @(posedge clk)
+-    if (rst) begin p2_mode <= 0; p2_lo <= 0; p2_pi <= 0; p2_di <= 0; end
++    if (rst) begin p2_mode <= 0; p2_lo <= 0; p2_pi <= 0; p2_di <= 0; p4_mode <= 0; p4_c2 <= 0; p4_c3 <= 0; end
+     else begin
+       if (start) begin
+         p2_mode <= use_p2; p2_lo <= cmd.w4[15:0] >> 1; p2_pi <= 0; p2_di <= 0;
++        p4_mode <= use_p4; p4_c2 <= p4_n2; p4_c3 <= p4_n3;
+       end
+       if (pop && last_k) p2_pi <= p2_pi + 1'b1;
+       if (d_pop) p2_di <= p2_di + 1'b1;
+@@ -203,7 +257,8 @@ module otpu_mxu
+         (int'(icmd.w4[23:16]) + 1) / 2 : int'(icmd.w4[23:16])) > DEPTH)
+       $fatal(1, "otpu_mxu: a replayed row (M > MCOLS) must fit the FIFO: KB %0d, DEPTH %0d",
+              icmd.w4[23:16], DEPTH);
+-    if (icmd.flags[6] && icmd.flags[5:4] != WF_W8 && 2 * int'(icmd.w6[23:16]) > MCOLS)
++    // (P4: M = 4 is its four slots on two column pairs, not four PAIR rows)
++    if (icmd.flags[6] && icmd.flags[5:4] != WF_W8 && 2 * int'(icmd.w6[23:16]) > MCOLS && !use_p4)
+       $fatal(1, "otpu_mxu: PAIR needs 2*M <= MCOLS");
+   end
+ `endif
+@@ -395,7 +450,8 @@ module otpu_mxu
+   // are in the FIFOs (a later group finds them there), so a row never stalls in its middle: a
+   // cycle without a pop is a bubble between rows
+   wire [15:0] c_rch = (c_w4 && !c_pair) ? 16'((32'(c_KBa) + 1) / 2) : c_KBa;   // chunks a row
+-  wire row_in   = (!p2_mode || p2_ready) && (!p2_present || cg != 0 ||
++  wire row_in   = (!p2_mode || p2_ready) &&
++                  (!p4_mode || ((f3_ready || !p4_pr2) && (f4_ready || !p4_pr3))) && (!p2_present || cg != 0 ||
+                   (32'(f_count) >= 32'(c_rch) && (c_unit || 32'(s_count) >= 32'(c_rch))));
+   wire pop      = more && f_av && (c_unit || s_av) &&
+                   (ck != 0 || (row_in && (RFW+2)'(rows_live) + (RFW+2)'(rows_p) < (RFW+2)'(RF)));
+@@ -682,6 +738,7 @@ module otpu_mxu
+     end
+     cu0 <= c_unit;
+     rs0 <= c_rsc;
++    p4v0 <= {pop && p4_mode && p4_pr3, pop && p4_mode && p4_pr2};
+     wf0 <= c_wf;
+     pr0 <= c_pair;
+     hi0 <= c_hi;
+@@ -717,13 +774,19 @@ module otpu_mxu
+   endfunction
+   // the low block: the advance's half (4-bit without PAIR) or the entry's low block
+   wire [63:0] blo0 = (w40 && !pr0 && m0.h) ? sr1 : sr0[63:0];
+-  bdec_t dlo1, dhi1, p2_dlo1, p2_dhi1;
++  bdec_t dlo1, dhi1, p2_dlo1, p2_dhi1, f3_dlo1, f3_dhi1, f4_dlo1, f4_dhi1;
++  logic [1:0] p4v0, p4v1;                   // P4: slots 2 / 3 in the block at S0 / S1
+   logic  vlo1, vhi1;
+   logic [MCOLS-1:0][3:0][7:0] da1;
+   logic [MCOLS-1:0] hi1;
+   always_ff @(posedge clk) begin
+     p2_dlo1 <= bdec(p2_sr0[63:0], wf0, cu0 || rs0);
+     p2_dhi1 <= bdec(p2_sr1, wf0, cu0 || rs0);
++    f3_dlo1 <= bdec(f3_sr0[63:0], wf0, cu0 || rs0);
++    f3_dhi1 <= bdec(f3_sr1, wf0, cu0 || rs0);
++    f4_dlo1 <= bdec(f4_sr0[63:0], wf0, cu0 || rs0);
++    f4_dhi1 <= bdec(f4_sr1, wf0, cu0 || rs0);
++    p4v1 <= p4v0;
+     dlo1 <= bdec(blo0, wf0, cu0 || rs0);
+     dhi1 <= bdec(sr1, wf0, cu0 || rs0);
+     vlo1 <= m0.v;
+@@ -751,6 +814,25 @@ module otpu_mxu
+         sh = s - 11'(da1[j][g / 2]);
+         bm2[j][g] <= (v && !sh[10]) ? 17'(17'(m) << sh[4:0]) : 17'd0;
+       end
++  // P4: the high field's B, per column from slot 2 (columns 0, 1) or 3 (2, 3); an absent slot's
++  // B is 0, so its (stale) weights add nothing
++  logic [MCOLS-1:0][7:0][16:0] bm2b;
++  if (P4) begin : g_bm2b
++    always_ff @(posedge clk)
++      for (int j = 0; j < MCOLS; j++)
++        for (int g = 0; g < 8; g++) begin
++          logic [10:0] sh, s;
++          logic [5:0]  m;
++          logic        v;
++          s = (j < 2) ? (hi1[j] ? f3_dhi1.s[g] : f3_dlo1.s[g]) : (hi1[j] ? f4_dhi1.s[g] : f4_dlo1.s[g]);
++          m = (j < 2) ? (hi1[j] ? f3_dhi1.m[g] : f3_dlo1.m[g]) : (hi1[j] ? f4_dhi1.m[g] : f4_dlo1.m[g]);
++          v = (hi1[j] ? vhi1 : vlo1) && ((j < 2) ? p4v1[0] : p4v1[1]);
++          sh = s - 11'(da1[j][g / 2]);
++          bm2b[j][g] <= (v && !sh[10]) ? 17'(17'(m) << sh[4:0]) : 17'd0;
++        end
++  end else begin : g_no_bm2b
++    assign bm2b = '0;
++  end
+   // the row's Sw (UNIT: 1) and each column's Sa * 2^-W, with every advance (the row's last
+   // carries them to the result FIFO): fp_mul's flush and rounding at the bottom of the range
+   wire [31:0] sw0 = cu0 ? F_ONE : sr0[95:64];
+@@ -769,11 +851,13 @@ module otpu_mxu
+     return {x[31], 31'd0};
+   endfunction
+   wire [4:0] wk = (wf0 == WF_W8) ? 5'd16 : (wf0 == WF_NV) ? 5'd13 : 5'd11;
+-  logic [31:0] sw1, p2_sw1;
++  logic [31:0] sw1, p2_sw1, f3_sw1, f4_sw1;
+   logic [MCOLS-1:0][31:0] sap1;
+   always_ff @(posedge clk) begin
+     sw1 <= sw0;
+     p2_sw1 <= cu0 ? F_ONE : p2_sr0[95:64];
++    f3_sw1 <= cu0 ? F_ONE : f3_sr0[95:64];
++    f4_sw1 <= cu0 ? F_ONE : f4_sr0[95:64];
+     for (int j = 0; j < MCOLS; j++) sap1[j] <= fp_pow2m(as0[j*64 +: 32], wk);
+   end
+ `ifndef SYNTHESIS
+@@ -812,10 +896,31 @@ module otpu_mxu
+   always_ff @(posedge clk)
+     for (int j = 1; j < MCOLS; j++)
+       wc[j] <= (P2 && p2_mode && j == 2) ? p2_root : wc[j-1];
++  // P4: the high field's weights, slot 2 from column 0 (as the accelerator's), slot 3 from column 2
++  // (as P2's second root), hopping along beside wc
++  logic [D-1:0][15:0] wc2 [MCOLS];
++  logic [D-1:0][15:0] f3_wd, f4_wd, f4_root;
++  if (P4) begin : g_p4_root
++    always_ff @(posedge clk)
++      for (int i = 0; i < D; i++) begin
++        f3_wd[i] <= {wsel(f3_w0, i, 1'b1, wf0), wsel(f3_w0, i, m0.h, wf0)};
++        f4_wd[i] <= {wsel(f4_w0, i, 1'b1, wf0), wsel(f4_w0, i, m0.h, wf0)};
++      end
++    for (genvar i = 0; i < D; i++) begin : g_w
++      otpu_skew #(.W(16), .N(i % CLS)) u_w3 (.clk, .en(1'b1), .d(f3_wd[i]), .q(wc2[0][i]));
++      otpu_skew #(.W(16), .N(i % CLS + 1)) u_w4 (.clk, .en(1'b1), .d(f4_wd[i]), .q(f4_root[i]));
++    end
++    always_ff @(posedge clk)
++      for (int j = 1; j < MCOLS; j++) wc2[j] <= (j == 2) ? f4_root : wc2[j-1];
++  end else begin : g_no_p4_root
++    always_comb for (int j = 0; j < MCOLS; j++) wc2[j] = '0;
++    assign f3_wd = '0; assign f4_wd = '0; assign f4_root = '0;
++  end
+   logic [7:0] as_k [MCOLS][D];
+   logic signed [23:0] preg [MCOLS][D];                // running sums (the DSPs' P registers;
+                                                       // a chain's last: its P, unregistered)
+   logic [47:0] pc [MCOLS][D];                         // their cascade outputs
++  logic signed [47:0] pw48 [MCOLS][D];                // P4: the sums, all 48 bits (chain ends)
+ `ifndef SYNTHESIS
+   bit hi_v;                                           // hi0 and the PEs' selects are loaded
+   initial hi_v = 1'b0;
+@@ -828,21 +933,43 @@ module otpu_mxu
+       // columns past the first register their weights in the DSP (WREG), from the previous
+       // column's hop: a copy of wc[j]
+       localparam int JW = (j == 0) ? 0 : j - 1;
+-      otpu_pe #(.FIRST(i % CLS == 0), .LAST(i % CLS == CLS - 1), .WREG(j != 0)) u_pe (
+-        .clk, .en(1'b1), .act(as_k[j][i]), .wlo((P2 && p2_mode && j == 2) ? p2_root[i][7:0] : wc[JW][i][7:0]),
+-        .whi((P2 && p2_mode && j == 2) ? p2_root[i][15:8] : wc[JW][i][15:8]),
+-        .sel(c_hi[j]),
+-        .pcin((i % CLS == 0) ? 48'd0 : pc[j][(i % CLS == 0) ? i : i - 1]), .pcout(pc[j][i]),
+-        .p(preg[j][i]));
++      if (P4) begin : g_pe4
++        otpu_pe4 #(.FIRST(i % CLS == 0), .LAST(i % CLS == CLS - 1), .WREG(j != 0)) u_pe (
++          .clk, .en(1'b1), .act(as_k[j][i]), .wlo((P2 && p2_mode && j == 2) ? p2_root[i][7:0] : wc[JW][i][7:0]),
++          .whi((P2 && p2_mode && j == 2) ? p2_root[i][15:8] : wc[JW][i][15:8]),
++          .wlo2((j == 2) ? f4_root[i][7:0] : wc2[JW][i][7:0]),
++          .whi2((j == 2) ? f4_root[i][15:8] : wc2[JW][i][15:8]),
++          .sel(c_hi[j]), .pk(p4_mode),
++          .pcin((i % CLS == 0) ? 48'd0 : pc[j][(i % CLS == 0) ? i : i - 1]), .pcout(pc[j][i]),
++          .p(preg[j][i]), .pw(pw48[j][i]));
+ `ifndef SYNTHESIS
+-      // the DSP's select register is hi0[j] (both are c_hi[j], loaded every cycle)
+-      always @(posedge clk) begin
+-        if (hi_v && u_pe.selr != hi0[j])
+-          $fatal(1, "otpu_mxu: PE %0d.%0d's select %0d is not hi0 %0d", j, i, u_pe.selr, hi0[j]);
+-        if (hi_v && j != 0 && {u_pe.whr, u_pe.wlr} != wc[j][i])
+-          $fatal(1, "otpu_mxu: PE %0d.%0d's weights are not wc", j, i);
+-      end
++        // the DSP's select register is hi0[j] (both are c_hi[j], loaded every cycle)
++        always @(posedge clk) begin
++          if (hi_v && u_pe.selr != hi0[j])
++            $fatal(1, "otpu_mxu: PE %0d.%0d's select %0d is not hi0 %0d", j, i, u_pe.selr, hi0[j]);
++          if (hi_v && j != 0 && {u_pe.whr, u_pe.wlr} != wc[j][i])
++            $fatal(1, "otpu_mxu: PE %0d.%0d's weights are not wc", j, i);
++        end
++`endif
++      end else begin : g_pe
++        otpu_pe #(.FIRST(i % CLS == 0), .LAST(i % CLS == CLS - 1), .WREG(j != 0)) u_pe (
++          .clk, .en(1'b1), .act(as_k[j][i]), .wlo((P2 && p2_mode && j == 2) ? p2_root[i][7:0] : wc[JW][i][7:0]),
++          .whi((P2 && p2_mode && j == 2) ? p2_root[i][15:8] : wc[JW][i][15:8]),
++          .sel(c_hi[j]),
++          .pcin((i % CLS == 0) ? 48'd0 : pc[j][(i % CLS == 0) ? i : i - 1]), .pcout(pc[j][i]),
++          .p(preg[j][i]));
++        assign pw48[j][i] = 48'(preg[j][i]);
++`ifndef SYNTHESIS
++        // the DSP's select register is hi0[j] (both are c_hi[j], loaded every cycle)
++        always @(posedge clk) begin
++          if (hi_v && u_pe.selr != hi0[j])
++            $fatal(1, "otpu_mxu: PE %0d.%0d's select %0d is not hi0 %0d", j, i, u_pe.selr, hi0[j]);
++          if (hi_v && j != 0 && {u_pe.whr, u_pe.wlr} != wc[j][i])
++            $fatal(1, "otpu_mxu: PE %0d.%0d's weights are not wc", j, i);
++        end
+ `endif
++      end
++
+     end
+   end
+ 
+@@ -850,17 +977,34 @@ module otpu_mxu
+   // their B (skewed from S2 to the column end's input registers, S0 + CLS + 2 + j), the row's
+   // first block at the accumulator's OPMODE register (two cycles later), the row sum in the
+   // accumulator CLS + 6 + j edges after S0, deskewed to S0 + LROW
+-  logic [MCOLS-1:0][47:0] acc_al;
++  logic [MCOLS-1:0][47:0] acc_al, acc2_al;
+   for (genvar j = 0; j < MCOLS; j++) begin : g_col_end
+     logic [7:0][23:0] ca, cd;
+     logic [7:0][16:0] bmd;
+     logic             fst;
+     logic [47:0]      acc;
++    // P4: the chain end's low field sext(P[17:0]), else its 24-bit sum
+     always_comb
+       for (int g = 0; g < 8; g++) begin
+-        ca[g] = preg[j][g * CPG * CLS + CLS - 1];
++        ca[g] = (P4 && p4_mode) ? 24'($signed(pw48[j][g * CPG * CLS + CLS - 1][17:0])) :
++                                  preg[j][g * CPG * CLS + CLS - 1];
+         cd[g] = (CPG == 2) ? preg[j][(g * CPG + 1) * CLS + CLS - 1] : 24'd0;
+       end
++    if (P4) begin : g_hi
++      // the high field P[47:18] + P[17] (P = hi * 2^18 + lo, lo = sext(P[17:0])), its own B
++      logic [7:0][23:0] ch;
++      logic [7:0][16:0] bmd2;
++      logic [47:0]      acc2;
++      always_comb
++        for (int g = 0; g < 8; g++)
++          ch[g] = 24'($signed(pw48[j][g * CLS + CLS - 1][47:18]) +
++                      30'(pw48[j][g * CLS + CLS - 1][17]));
++      otpu_skew #(.W(8 * 17), .N(CLS - 1 + j)) u_bm2 (.clk, .en(1'b1), .d(bm2b[j]), .q(bmd2));
++      otpu_mxce #(.CPG(1)) u_ce2 (.clk, .a(ch), .d('0), .bm(bmd2), .first(fst), .acc(acc2));
++      otpu_skew #(.W(48), .N(MCOLS - 1 - j)) u_dsk2 (.clk, .en(1'b1), .d(acc2), .q(acc2_al[j]));
++    end else begin : g_nhi
++      assign acc2_al[j] = '0;
++    end
+     otpu_skew #(.W(8 * 17), .N(CLS - 1 + j)) u_bm (.clk, .en(1'b1), .d(bm2[j]), .q(bmd));
+     otpu_skew #(.W(1), .N(CLS + 4 + j)) u_f (.clk, .en(1'b1), .d(m0.v && m0.first), .q(fst));
+     otpu_mxce #(.CPG(CPG)) u_ce (.clk, .a(ca), .d(cd), .bm(bmd), .first(fst), .acc);
+@@ -869,8 +1013,14 @@ module otpu_mxu
+   // the row's last block, PAIR and M at S0 + LROW; Sw and the Sa' from S1
+   logic             tl_v, tl_pr;
+   logic [7:0]       tl_M;
+-  logic [31:0]      tl_sw, p2_tl_sw;
++  logic [31:0]      tl_sw, p2_tl_sw, f3_tl_sw, f4_tl_sw;
+   otpu_skew #(.W(32), .N(LROW - 1)) u_p2_ts (.clk, .en(1'b1), .d(p2_sw1), .q(p2_tl_sw));
++  if (P4) begin : g_p4_ts
++    otpu_skew #(.W(64), .N(LROW - 1)) u_ts34 (.clk, .en(1'b1), .d({f4_sw1, f3_sw1}),
++                                             .q({f4_tl_sw, f3_tl_sw}));
++  end else begin : g_no_p4_ts
++    assign f3_tl_sw = '0; assign f4_tl_sw = '0;
++  end
+   logic [MCOLS-1:0][31:0] tl_sa;
+   otpu_delay #(.W(1 + 1 + 8), .N(LROW)) u_tl (.clk, .en(1'b1), .d({m0.v && m0.last, pr0, M0}),
+                                              .q({tl_v, tl_pr, tl_M}));
+@@ -881,7 +1031,7 @@ module otpu_mxu
+   logic             rv;
+   logic [MCOLS-1:0][47:0] rowi;
+   logic [MCOLS-1:0][31:0] rsa;
+-  logic [31:0]      rsw, p2_rsw;
++  logic [31:0]      rsw, p2_rsw, f3_rsw, f4_rsw;
+   always_ff @(posedge clk) begin
+     rv <= !rst && tl_v;
+     for (int j = 0; j < MCOLS; j++) begin
+@@ -894,11 +1044,19 @@ module otpu_mxu
+     rsa <= tl_sa;
+     rsw <= tl_sw;
+     p2_rsw <= p2_tl_sw;
++    f3_rsw <= f3_tl_sw;
++    f4_rsw <= f4_tl_sw;
+     if (P2 && p2_mode) begin
+       rowi[0] <= acc_al[0] + (tl_pr ? acc_al[1] : 48'd0);
+       rowi[1] <= acc_al[2] + (tl_pr ? acc_al[3] : 48'd0);
+       rsa[1] <= tl_sa[2];
+     end
++    if (P4 && p4_mode) begin
++      rowi[2] <= acc2_al[0] + acc2_al[1];
++      rowi[3] <= acc2_al[2] + acc2_al[3];
++      rsa[2] <= tl_sa[0];
++      rsa[3] <= tl_sa[2];
++    end
+   end
+ 
+   // ================================================================== result FIFO
+@@ -908,7 +1066,7 @@ module otpu_mxu
+   // head row and the row after it are registered (rh0, rh1) and the last pop picks the head
+   // (rfh). One RAM copy per read address: a single read port each infers as LUT RAM.
+   // A row: MCOLS integers, MCOLS Sa', Sw
+-  localparam int RW_ = MCOLS * 48 + MCOLS * 32 + 32 + (P2 ? 32 : 0);
++  localparam int RW_ = MCOLS * 48 + MCOLS * 32 + 32 + (P2 ? 32 : 0) + (P4 ? 64 : 0);
+   logic [RFW-1:0] rf_q, rf_t;
+   logic [RFW:0]   rf_n;
+   logic           rf_hs;                     // the last cycle popped a row
+@@ -917,7 +1075,8 @@ module otpu_mxu
+   logic [2:0][RW_-1:0] rq;                   // rows rf_q + c, as they are after this cycle
+   logic [2:0][RFW-1:0] rf_qc;
+   always_comb begin
+-    if (P2) rowp = {p2_rsw, rsw, rsa, rowi};
++    if (P4) rowp = {f4_rsw, f3_rsw, p2_rsw, rsw, rsa, rowi};
++    else if (P2) rowp = {p2_rsw, rsw, rsa, rowi};
+     else rowp = {rsw, rsa, rowi};
+     for (int c = 0; c < 3; c++) rf_qc[c] = rf_q + RFW'(c);
+   end
+@@ -950,6 +1109,8 @@ module otpu_mxu
+   wire [31:0]            rfh_sw = rfh[MCOLS * 80 +: 32];
+ 
+   wire [31:0] rfh_sw2 = P2 ? 32'(rfh >> (MCOLS * 80 + 32)) : rfh_sw;
++  wire [31:0] rfh_sw3 = P4 ? 32'(rfh >> (MCOLS * 80 + 64)) : rfh_sw;
++  wire [31:0] rfh_sw4 = P4 ? 32'(rfh >> (MCOLS * 80 + 96)) : rfh_sw;
+   // ================================================================== drain
+   // lanes this cycle: results dj .. dj+ncnt-1 of the head row, stopping at a bank conflict
+   logic [31:0] drow [MCOLS];                 // replay: dad of the head row's group 0
+@@ -1069,15 +1230,22 @@ module otpu_mxu
+     else if (t_gnt) begin
+       p1.v <= drain_go;
+       p1.m <= drain_go ? dln : '0;
+-      if (P2 && p2_mode && p2_di >= p2_lo)
++      if (P2 && p2_mode && !p4_mode && p2_di >= p2_lo)
+         for (int k = 0; k < NL; k++) if (32'(dj) + k == 0) p1.m[k] <= 1'b0;
++      // P4: slots 2 / 3 past their rows
++      if (P4 && p4_mode)
++        for (int k = 0; k < NL; k++)
++          if ((32'(dj) + k == 2 && p2_di >= p4_c2) || (32'(dj) + k == 3 && p2_di >= p4_c3))
++            p1.m[k] <= 1'b0;
+       p1.ad <= dal;
+       p1.col <= dcol_l;
+     end
+   always_ff @(posedge clk)
+     if (t_gnt) begin
+       p1_x <= dx_l; p1_sa <= dsa_l; for (int k = 0; k < NL; k++)
+-        p1_sw[k] <= (P2 && p2_mode && 32'(dj) + k == 1) ? rfh_sw2 : rfh_sw;
++        p1_sw[k] <= (P2 && p2_mode && 32'(dj) + k == 1) ? rfh_sw2 :
++                    (P4 && p4_mode && 32'(dj) + k == 2) ? rfh_sw3 :
++                    (P4 && p4_mode && 32'(dj) + k == 3) ? rfh_sw4 : rfh_sw;
+     end
+   for (genvar k = 0; k < NL; k++) begin : g_lane
+     otpu_mx_lane #(.LM(LM)) u_l (.clk, .en(t_gnt), .x(p1_x[k]), .sw(p1_sw[k]), .sa(p1_sa[k]),
+@@ -1348,7 +1516,7 @@ module otpu_mxu
+         qn = qn + 1;
+         if (!cmd_tz) begin
+           i_ini  <= 1'b1;
+-          i_left <= use_p2 ? 32'(cmd.w4[15:0] >> 1) * 32'(cmd_KBa) : cmd_total;
++          i_left <= (use_p2 && !use_p4) ? 32'(cmd.w4[15:0] >> 1) * 32'(cmd_KBa) : cmd_total;
+           i_KB   <= cmd_KBa;
+           i_rs   <= icmd.w5;
+           i_srs  <= icmd.w7;
+@@ -1779,6 +1947,9 @@ module otpu_mxu_p2_feed
+ #(parameter int D = 128, DEPTH = 1024, parameter bit FIFO_URAM = 1'b0) (
+   input logic clk, rst, start,
+   input cmd_t cmd,
++  // P4: the slot's first row and rows (ovr), instead of P2's [N/2, N); no rows: not started
++  input logic ovr,
++  input logic [15:0] o_lo, o_nr,
+   input logic pop,
+   output logic ready,
+   output logic [D*8-1:0] w0,
+@@ -1838,12 +2009,12 @@ module otpu_mxu_p2_feed
+       th <= 0; tt <= 0; nt <= 0;
+       adv <= 0; unit_w <= 0; w4 <= 0;
+     end else begin
+-      if (start) begin
++      if (start && !(ovr && o_nr == 0)) begin
+         logic [31:0] lo;
+-        lo = 32'(cmd.w4[15:0] >> 1);
++        lo = ovr ? 32'(o_lo) : 32'(cmd.w4[15:0] >> 1);
+         unit_w <= cmd.flags[0]; w4 <= cmd.flags[5:4] != 0;
+         adv <= cmd.flags[5:4] != 0 ? (16'(cmd.w4[23:16])+1)/2 : 16'(cmd.w4[23:16]);
+-        nr <= cmd.w4[15:0] - 16'(lo);
++        nr <= ovr ? o_nr : cmd.w4[15:0] - 16'(lo);
+         k0 <= cmd.w4[31:24];
+         scale_bias <= cmd.flags[5:4] != 0 ? 32'd8 + 32'(cmd.w4[31:24])*4 :
+                                                         32'd4 + 32'(cmd.w4[31:24]);
+diff --git a/rtl/shell/otpu_board.sv b/rtl/shell/otpu_board.sv
+index de417d31..57df6f1e 100644
+--- a/rtl/shell/otpu_board.sv
++++ b/rtl/shell/otpu_board.sv
+@@ -58,6 +58,7 @@ module otpu_board #(
+   parameter int PQ_WIN      = 1024,    // cycles per P/Q counter window
+   parameter bit HAS_I2C     = 1'b1,    // the I2C pins are wired (CAPS bit2)
+   parameter bit MXU_P2 = 1'b0,    // two native read contexts per channel; external wide fabric required
++  parameter bit MXU_P4 = 1'b0,    // packed FP4: two more read contexts per channel (n34; needs MXU_P2)
+   parameter bit MXU_FIFO_URAM = 1'b0, // opt-in sync FIFO storage, same cycles
+   parameter bit CHASH       = 1'b1,    // hashed channel interleave (otpu_native_dram; CAPS bit7)
+   parameter bit DSTEP       = 1'b1,    // the DMA's DSTEP datapath (CAPS bit6; 0 leaves it out)
+@@ -112,6 +113,12 @@ module otpu_board #(
+   output logic [2*S-1:0][24:0] n2_caddr,
+   input logic [2*S-1:0] n2_rvalid,
+   input logic [2*S-1:0][511:0] n2_rdata,
++  // MXU_P4: read contexts 3 and 4 of every channel ([k][channel], as n2)
++  output logic [1:0][2*S-1:0] n34_cvalid,
++  input  logic [1:0][2*S-1:0] n34_cready,
++  output logic [1:0][2*S-1:0][24:0] n34_caddr,
++  input  logic [1:0][2*S-1:0] n34_rvalid,
++  input  logic [1:0][2*S-1:0][511:0] n34_rdata,
+   output logic [S-1:0][1:0][3:0][63:0] stream_bytes, // [slice][stream]: logical B/A, physical cmd/return
+   output logic [S-1:0][63:0] dma_read_bytes,
+   // ---- memory channels 0 .. 2S-1: native masters (otpu_native_dram; slice s on 2s, 2s + 1)
+@@ -195,7 +202,7 @@ module otpu_board #(
+   logic [S-1:0][31:0] x_ld_addr, x_ld_n;
+   logic [31:0] x_arg [S][8];
+   // the free-running counters' increments: every channel's beats, every slice's instructions
+-  localparam int CW = $clog2(S * (MXU_P2 ? 4 : 2) + 1), IW = $clog2(2 * S + 1);
++  localparam int CW = $clog2(S * (MXU_P4 ? 8 : MXU_P2 ? 4 : 2) + 1), IW = $clog2(2 * S + 1);
+   logic [CW-1:0] dram_rd, dram_wr;
+   logic [IW-1:0] instr;
+   logic [31:0] arg [8];               // the run's arguments (ARG0..7: R8..R15 at the start)
+@@ -209,6 +216,10 @@ module otpu_board #(
+                                        //   m_rv: a b_rvalid the cycle before
+   logic [31:0] sw_addr, sw_wdata;
+   logic a2_req,a2_rdy,a2_rvalid,b2_req,b2_rdy,b2_rvalid,m2_rd_idle;
++  logic [1:0] a34_req,a34_rdy,a34_rvalid,b34_req,b34_rdy,b34_rvalid,m34_rd_idle;
++  logic [1:0][31:0] a34_addr,b34_addr;
++  logic [1:0][255:0] a34_rdata;
++  logic [1:0][D*8-1:0] b34_rdata;
+   logic [1:0][63:0] b_bytes;
+   logic [31:0] a2_addr,b2_addr;
+   logic [255:0] a2_rdata;
+@@ -327,15 +338,16 @@ module otpu_board #(
+   otpu_slice #(.SID(0), .S(S), .D(D), .MCOLS(MCOLS), .ACT_BLOCKS(ACT_BLOCKS), .ACT_ROWS(ACT_ROWS),
+                .TMEM_WORDS(TMEM_WORDS), .IMEM_WORDS(IMEM_WORDS), .FIFO_DEPTH(FIFO_DEPTH),
+                .LANES(LANES), .WIN(WIN), .RPB(RPB), .WPB(WPB), .MXU_IMPL(MXU_IMPL),
+-               .MXU_CL(MXU_CL), .MXU_E(MXU_E), .MXU_P2(MXU_P2), .MXU_FIFO_URAM(MXU_FIFO_URAM), .VPU_CL(VPU_CL), .ULANES(ULANES), .PQ_WIN(PQ_WIN),
++               .MXU_CL(MXU_CL), .MXU_E(MXU_E), .MXU_P2(MXU_P2), .MXU_P4(MXU_P4), .MXU_FIFO_URAM(MXU_FIFO_URAM), .VPU_CL(VPU_CL), .ULANES(ULANES), .PQ_WIN(PQ_WIN),
+                .SEQ_WC(SEQ_WC), .HAS_DSTEP(DSTEP), .TMEM_IMPL(TMEM_IMPL), .TMEM_RQ(TMEM_RQ),
+                .TMEM_NSB(TMEM_NSB), .TMEM_SBP(TMEM_SBP), .TMEM_SBH(TMEM_SBH), .TMEM_RPL(TMEM_RPL), .TMEM_TDP(TMEM_TDP),
+                .TMEM_GST(TMEM_GST), .TMEM_PMP(TMEM_PMP), .TMEM_PRK(TMEM_PRK), .TMEM_SDM(TMEM_SDM)) u_slice (
+     .clk, .clk_f, .sys_rst(x_srst[0]), .rst(x_rst[0]), .rinit(x_arg[0]), .ld_start(x_ld_start[0]),
+     .ld_addr(x_ld_addr[0]), .ld_n(x_ld_n[0]),
+     .ld_busy(q_ld_busy[0]), .a_rdy, .b_rdy, .sw_rdy, .wr_idle(m_wr_idle),
+-    .rd_idle(m_rd_idle && m2_rd_idle),
++    .rd_idle(m_rd_idle && m2_rd_idle && &m34_rd_idle),
+     .a2_req,.a2_addr,.a2_rdy,.a2_rvalid,.a2_rdata,.b2_req,.b2_addr,.b2_rdy,.b2_rvalid,.b2_rdata,
++    .a34_req,.a34_addr,.a34_rdy,.a34_rvalid,.a34_rdata,.b34_req,.b34_addr,.b34_rdy,.b34_rvalid,.b34_rdata,
+     .a_req, .a_we, .a_addr, .a_wdata, .a_be, .a_rvalid, .a_rdata,
+     .sw_req, .sw_addr, .sw_wdata, .sw_be,
+     .b_req, .b_tag, .b_we, .b_wmask, .b_wdata, .b_addr, .b_par, .b_rvalid, .b_rtag, .b_rdata,
+@@ -380,8 +392,9 @@ module otpu_board #(
+   // reads only) and port B's input register holds no data (a b_rvalid the cycle before, m_rv). A
+   // request or data there is in neither the slice's units nor the adapter (otpu_slice)
+   assign q_wr_idle[0] = m_wr_idle && !sw_req && !(b_req && b_we);
+-  assign q_rd_idle[0] = m_rd_idle && m2_rd_idle && !a_req && !a2_req && !(b_req && !b_we) && !b2_req && !m_rv;
+-  always_ff @(posedge clk) m_rv <= !x_srst[0] && (b_rvalid || b2_rvalid);
++  assign q_rd_idle[0] = m_rd_idle && m2_rd_idle && &m34_rd_idle && !a_req && !a2_req && !(|a34_req) &&
++                        !(b_req && !b_we) && !b2_req && !(|b34_req) && !m_rv;
++  always_ff @(posedge clk) m_rv <= !x_srst[0] && (b_rvalid || b2_rvalid || |b34_rvalid);
+   otpu_native_dram #(.D(D), .CHASH(CHASH), .RD(MXU_P2 ? 256 : 128)) u_mem (
+     .clk, .rst(x_srst[0]), .a_flush(x_rst[0] || x_ld_start[0] || a_inval),
+     .a_rdy_x(a_rdy), .a_req_x(a_req), .a_we_x(a_we), .a_addr_x(a_addr), .a_wdata_x(a_wdata),
+@@ -413,6 +426,23 @@ module otpu_board #(
+     assign a2_rdata='0;assign b2_rdata='0;assign m2_rd_idle=1;
+     assign n2_cvalid[1:0]='0;assign n2_caddr[1:0]='0;assign stream_bytes[0][1]='0;
+   end
++  if(MXU_P4) begin:g_p4
++    for(genvar k=0;k<2;k++) begin:g_k
++      otpu_native_dram_p2 #(.D(D),.CHASH(CHASH),.RD(256)) u_mem34(
++        .clk,.rst(x_srst[0]),.a_flush(x_rst[0] || x_ld_start[0] || a_inval),.write_idle(m_wr_idle),
++        .a_req(a34_req[k]),.a_addr(a34_addr[k]),.a_rdy(a34_rdy[k]),.a_rvalid(a34_rvalid[k]),.a_rdata(a34_rdata[k]),
++        .b_req(b34_req[k]),.b_addr(b34_addr[k]),.b_rdy(b34_rdy[k]),.b_rvalid(b34_rvalid[k]),.b_rdata(b34_rdata[k]),
++        .rd_idle(m34_rd_idle[k]),.st_b_read_bytes(),.st_a_read_bytes(),.st_native_read_bytes(),.st_native_return_bytes(),
++        .n_cvalid(n34_cvalid[k][1:0]),.n_cready(n34_cready[k][1:0]),.n_caddr(n34_caddr[k][1:0]),
++        .n_rvalid(n34_rvalid[k][1:0]),.n_rdata(n34_rdata[k][1:0]));
++    end
++  end else begin:g_no_p4
++    assign a34_rdy='0;assign b34_rdy='0;assign a34_rvalid='0;assign b34_rvalid='0;
++    assign a34_rdata='0;assign b34_rdata='0;assign m34_rd_idle='1;
++    for(genvar k=0;k<2;k++) begin:g_k
++      assign n34_cvalid[k][1:0]='0;assign n34_caddr[k][1:0]='0;
++    end
++  end
+ 
+   // ---- slices 1 .. S-1, each on its two channels
+   for (genvar s = 1; s < S; s++) begin : g_slice
+@@ -422,6 +452,10 @@ module otpu_board #(
+     logic [255:0]   a_rdata;
+     logic [3:0]     a_be, sw_be;
+     logic a2_req,a2_rdy,a2_rvalid,b2_req,b2_rdy,b2_rvalid,m2_rd_idle;
++    logic [1:0] a34_req,a34_rdy,a34_rvalid,b34_req,b34_rdy,b34_rvalid,m34_rd_idle;
++    logic [1:0][31:0] a34_addr,b34_addr;
++    logic [1:0][255:0] a34_rdata;
++    logic [1:0][D*8-1:0] b34_rdata;
+   logic [1:0][63:0] b_bytes;
+     logic [31:0] a2_addr,b2_addr;
+     logic [255:0] a2_rdata;
+@@ -434,7 +468,7 @@ module otpu_board #(
+     otpu_slice #(.SID(s), .S(S), .D(D), .MCOLS(MCOLS), .ACT_BLOCKS(ACT_BLOCKS),
+                  .ACT_ROWS(ACT_ROWS), .TMEM_WORDS(TMEM_WORDS), .IMEM_WORDS(IMEM_WORDS),
+                  .FIFO_DEPTH(FIFO_DEPTH), .LANES(LANES), .WIN(WIN), .RPB(RPB), .WPB(WPB),
+-                 .MXU_IMPL(MXU_IMPL), .MXU_CL(MXU_CL), .MXU_E(MXU_E), .MXU_P2(MXU_P2), .MXU_FIFO_URAM(MXU_FIFO_URAM), .VPU_CL(VPU_CL),
++                 .MXU_IMPL(MXU_IMPL), .MXU_CL(MXU_CL), .MXU_E(MXU_E), .MXU_P2(MXU_P2), .MXU_P4(MXU_P4), .MXU_FIFO_URAM(MXU_FIFO_URAM), .VPU_CL(VPU_CL),
+                  .ULANES(ULANES), .PQ_WIN(PQ_WIN), .SEQ_WC(SEQ_WC), .HAS_DSTEP(DSTEP),
+                  .TMEM_IMPL(TMEM_IMPL), .TMEM_RQ(TMEM_RQ),
+                  .TMEM_NSB(TMEM_NSB), .TMEM_SBP(TMEM_SBP), .TMEM_SBH(TMEM_SBH), .TMEM_RPL(TMEM_RPL), .TMEM_TDP(TMEM_TDP),
+@@ -442,8 +476,9 @@ module otpu_board #(
+       .clk, .clk_f, .sys_rst(x_srst[s]), .rst(x_rst[s]), .rinit(x_arg[s]), .ld_start(x_ld_start[s]),
+       .ld_addr(x_ld_addr[s]), .ld_n(x_ld_n[s]),
+       .ld_busy(q_ld_busy[s]), .a_rdy, .b_rdy, .sw_rdy, .wr_idle(m_wr_idle),
+-      .rd_idle(m_rd_idle && m2_rd_idle),
++      .rd_idle(m_rd_idle && m2_rd_idle && &m34_rd_idle),
+       .a2_req,.a2_addr,.a2_rdy,.a2_rvalid,.a2_rdata,.b2_req,.b2_addr,.b2_rdy,.b2_rvalid,.b2_rdata,
++      .a34_req,.a34_addr,.a34_rdy,.a34_rvalid,.a34_rdata,.b34_req,.b34_addr,.b34_rdy,.b34_rvalid,.b34_rdata,
+       .a_req, .a_we, .a_addr, .a_wdata, .a_be, .a_rvalid, .a_rdata,
+       .sw_req, .sw_addr, .sw_wdata, .sw_be,
+       .b_req, .b_tag, .b_we, .b_wmask, .b_wdata, .b_addr, .b_par, .b_rvalid, .b_rtag, .b_rdata,
+@@ -483,10 +518,28 @@ module otpu_board #(
+     assign a2_rdata='0;assign b2_rdata='0;assign m2_rd_idle=1;
+     assign n2_cvalid[2*s +: 2]='0;assign n2_caddr[2*s +: 2]='0;assign stream_bytes[s][1]='0;
+   end
++  if(MXU_P4) begin:g_p4
++    for(genvar k=0;k<2;k++) begin:g_k
++      otpu_native_dram_p2 #(.D(D),.CHASH(CHASH),.RD(256)) u_mem34(
++        .clk,.rst(x_srst[s]),.a_flush(x_rst[s] || x_ld_start[s] || a_inval),.write_idle(m_wr_idle),
++        .a_req(a34_req[k]),.a_addr(a34_addr[k]),.a_rdy(a34_rdy[k]),.a_rvalid(a34_rvalid[k]),.a_rdata(a34_rdata[k]),
++        .b_req(b34_req[k]),.b_addr(b34_addr[k]),.b_rdy(b34_rdy[k]),.b_rvalid(b34_rvalid[k]),.b_rdata(b34_rdata[k]),
++        .rd_idle(m34_rd_idle[k]),.st_b_read_bytes(),.st_a_read_bytes(),.st_native_read_bytes(),.st_native_return_bytes(),
++        .n_cvalid(n34_cvalid[k][2*s +: 2]),.n_cready(n34_cready[k][2*s +: 2]),.n_caddr(n34_caddr[k][2*s +: 2]),
++        .n_rvalid(n34_rvalid[k][2*s +: 2]),.n_rdata(n34_rdata[k][2*s +: 2]));
++    end
++  end else begin:g_no_p4
++    assign a34_rdy='0;assign b34_rdy='0;assign a34_rvalid='0;assign b34_rvalid='0;
++    assign a34_rdata='0;assign b34_rdata='0;assign m34_rd_idle='1;
++    for(genvar k=0;k<2;k++) begin:g_k
++      assign n34_cvalid[k][2*s +: 2]='0;assign n34_caddr[k][2*s +: 2]='0;
++    end
++  end
+ 
+     assign q_wr_idle[s] = m_wr_idle && !sw_req && !(b_req && b_we);     // as slice 0's
+-    assign q_rd_idle[s] = m_rd_idle && m2_rd_idle && !a_req && !a2_req && !(b_req && !b_we) && !b2_req && !m_rv;
+-    always_ff @(posedge clk) m_rv <= !x_srst[s] && (b_rvalid || b2_rvalid);
++    assign q_rd_idle[s] = m_rd_idle && m2_rd_idle && &m34_rd_idle && !a_req && !a2_req && !(|a34_req) &&
++                          !(b_req && !b_we) && !b2_req && !(|b34_req) && !m_rv;
++    always_ff @(posedge clk) m_rv <= !x_srst[s] && (b_rvalid || b2_rvalid || |b34_rvalid);
+   end
+ 
+   if (S == 1) begin : g_x1
+@@ -511,7 +564,8 @@ module otpu_board #(
+       dram_wr = '0;
+       instr = '0;
+       for (int c = 0; c < 2 * S; c++) begin
+-        dram_rd += CW'(n_rvalid[c]) + CW'(MXU_P2 && n2_rvalid[c]);
++        dram_rd += CW'(n_rvalid[c]) + CW'(MXU_P2 && n2_rvalid[c]) +
++                   CW'(MXU_P4 && n34_rvalid[0][c]) + CW'(MXU_P4 && n34_rvalid[1][c]);
+         dram_wr += CW'(n_wvalid[c] && n_wready[c]);
+       end
+       for (int k = 0; k < S; k++) instr += IW'(sl_ret[k]);
+@@ -540,7 +594,7 @@ module otpu_board #(
+     localparam int DW = 3 + L + 32 * L + L + 64 * L + 3 + 64 + 256;
+     // up, per slice: levels / pulses (request, read data, pop; cleared by reset), the data, the
+     // command, the status, the channels' beats this cycle
+-    localparam int RBW = MXU_P2 ? 3 : 2;
++    localparam int RBW = MXU_P4 ? 4 : MXU_P2 ? 3 : 2;
+     localparam int UW = 3 + 32 * L + CB + 6 + 2 + 32 + 2 * RBW;
+     logic                   h_ack, h_wv;
+     logic [S-1:0]           h_rv, h_req, h_dv, h_pop;
+@@ -593,7 +647,8 @@ module otpu_board #(
+         drd = '0;
+         dwr = '0;
+         for (int c = 2 * s; c < 2 * s + 2; c++) begin
+-          drd += RBW'(n_rvalid[c]) + RBW'(MXU_P2 && n2_rvalid[c]);
++          drd += RBW'(n_rvalid[c]) + RBW'(MXU_P2 && n2_rvalid[c]) +
++                 RBW'(MXU_P4 && n34_rvalid[0][c]) + RBW'(MXU_P4 && n34_rvalid[1][c]);
+           dwr += RBW'(n_wvalid[c] && n_wready[c]);
+         end
+       end
+diff --git a/rtl/tech/generic/otpu_tech_dsp.sv b/rtl/tech/generic/otpu_tech_dsp.sv
+index edaa00e3..b58a20a6 100644
+--- a/rtl/tech/generic/otpu_tech_dsp.sv
++++ b/rtl/tech/generic/otpu_tech_dsp.sv
+@@ -87,3 +87,51 @@ module otpu_mxce #(parameter int CPG = 1) (
+     acc <= (fr ? 48'd0 : acc) + p7;
+   end
+ endmodule
++
++
++// otpu_pe with packed FP4 (otpu_mxu P4): as otpu_pe while pk = 0. With pk = 1 the position
++// multiplies the activation by two weights at once, the low field's (wlo / whi by sel, the
++// column's block) and the high field's (wlo2 / whi2) shifted by 2^18:
++//   P = PCIN + act * (w + w2 * 2^18)
++// exact in 48 bits (|w|, |w2| <= 12 for E2M1 x 2, a chain of 16: each field's sum |.| < 2^15). The
++// low field of a chain end is sext(P[17:0]), the high field P[47:18] + P[17] (otpu_mxu). pk and
++// sel are per command (P4's drain barrier): constant while a block flows. pw: the 48-bit sum.
++module otpu_pe4 #(parameter bit FIRST = 1'b0, parameter bit LAST = 1'b0, parameter bit WREG = 1'b0) (
++  input  logic               clk,
++  input  logic               en,
++  input  logic [7:0]         act,
++  input  logic [7:0]         wlo,
++  input  logic [7:0]         whi,
++  input  logic [7:0]         wlo2,              // packed: the high field's weights
++  input  logic [7:0]         whi2,
++  input  logic               sel,
++  input  logic               pk,                // packed (from the next cycle on, as sel)
++  input  logic [47:0]        pcin,
++  output logic [47:0]        pcout,
++  output logic signed [23:0] p,
++  output logic signed [47:0] pw
++);
++  logic [7:0] br, wlr, whr, wl2r, wh2r;
++  logic       selr, pkr;
++  logic signed [47:0] m, pq;
++  wire  [7:0] wl = WREG ? wlr : wlo, wh = WREG ? whr : whi;
++  wire  [7:0] wl2 = WREG ? wl2r : wlo2, wh2 = WREG ? wh2r : whi2;
++  wire  signed [47:0] w1 = 48'($signed(selr ? wh : wl));
++  wire  signed [47:0] w2 = 48'($signed(selr ? wh2 : wl2));
++  wire  signed [47:0] pn = (FIRST ? 48'sd0 : $signed(pcin)) + m;
++  always_ff @(posedge clk) if (en) begin
++    br <= act;
++    selr <= sel;
++    pkr <= pk;
++    wlr <= wlo; whr <= whi; wl2r <= wlo2; wh2r <= whi2;
++    m <= 48'($signed(br)) * (pkr ? w1 + (w2 <<< 18) : w1);
++  end
++  if (LAST) begin : g_comb
++    assign pq = pn;
++  end else begin : g_preg
++    always_ff @(posedge clk) if (en) pq <= pn;
++  end
++  assign p  = pq[23:0];
++  assign pw = pq;
++  assign pcout = LAST ? 48'd0 : pq;
++endmodule
+diff --git a/rtl/tech/xilinxus/otpu_tech_dsp.sv b/rtl/tech/xilinxus/otpu_tech_dsp.sv
+index d833097d..ca9219d8 100644
+--- a/rtl/tech/xilinxus/otpu_tech_dsp.sv
++++ b/rtl/tech/xilinxus/otpu_tech_dsp.sv
+@@ -131,3 +131,57 @@ module otpu_mxce #(parameter int CPG = 1) (
+     .CARRYOUT(), .OVERFLOW(), .UNDERFLOW(), .PATTERNDETECT(), .PATTERNBDETECT(), .XOROUT());
+   assign acc = pf[8];
+ endmodule
++
++
++// otpu_pe with packed FP4 (otpu_mxu P4; rtl/tech/generic says what it computes). pk = 0: otpu_pe.
++// pk = 1: A = the column's low-field weight (wlo, or whi at sel), D = the high field's (wlo2 /
++// whi2 at sel) << 18, the pre-adder A + D (INMODE 00100), the multiplier (A + D) * B: two FP4
++// products a DSP, their chain sums in P's fields [17:0] and [47:18] (exact: < 2^45 a product,
++// < 2^47 a chain). The A / D selection is a fabric mux on the weights (pk, sel per command).
++// pw: P, all 48 bits (a chain end's two fields).
++module otpu_pe4 #(parameter bit FIRST = 1'b0, parameter bit LAST = 1'b0, parameter bit WREG = 1'b0) (
++  input  logic               clk,
++  input  logic               en,
++  input  logic [7:0]         act,
++  input  logic [7:0]         wlo,
++  input  logic [7:0]         whi,
++  input  logic [7:0]         wlo2,
++  input  logic [7:0]         whi2,
++  input  logic               sel,
++  input  logic               pk,
++  input  logic [47:0]        pcin,
++  output logic [47:0]        pcout,
++  output logic signed [23:0] p,
++  output logic signed [47:0] pw
++);
++  logic [47:0] pf;
++  wire  [7:0]  wa = (pk && sel) ? whi : wlo;
++  wire  [7:0]  w2 = sel ? whi2 : wlo2;
++  wire  [26:0] dd = pk ? {w2[7], w2, 18'd0} : {{19{whi[7]}}, whi};
++  wire  [4:0]  im = pk ? 5'b00100 : {2'b00, sel, sel, 1'b0};
++  DSP48E2 #(
++    .A_INPUT("DIRECT"), .B_INPUT("DIRECT"), .AMULTSEL("AD"), .BMULTSEL("B"),
++      .PREADDINSEL("A"), .USE_MULT("MULTIPLY"), .USE_WIDEXOR("FALSE"),
++    .USE_SIMD("ONE48"), .AREG(WREG ? 1 : 0), .ACASCREG(WREG ? 1 : 0), .BREG(1), .BCASCREG(1),
++    .CREG(0), .DREG(WREG ? 1 : 0),
++    .ADREG(0), .MREG(1), .PREG(LAST ? 0 : 1), .INMODEREG(1), .OPMODEREG(0), .ALUMODEREG(0),
++    .CARRYINREG(0), .CARRYINSELREG(0), .USE_PATTERN_DETECT("NO_PATDET"),
++    .AUTORESET_PATDET("NO_RESET"), .MASK(48'h3fffffffffff), .PATTERN(48'h0),
++    .SEL_MASK("MASK"), .SEL_PATTERN("PATTERN")
++  ) u_dsp (
++    .CLK(clk),
++    .A({{22{wa[7]}}, wa}), .B({{10{act[7]}}, act}), .C(48'd0), .D(dd),
++    .INMODE(im), .OPMODE(FIRST ? 9'b00_000_01_01 : 9'b00_001_01_01),
++    .ALUMODE(4'b0000), .CARRYIN(1'b0), .CARRYINSEL(3'b000),
++    .CEA1(1'b0), .CEA2(WREG ? en : 1'b0), .CEB1(en), .CEB2(en), .CEC(1'b0),
++    .CED(WREG ? en : 1'b0), .CEAD(1'b0),
++    .CEM(en), .CEP(LAST ? 1'b0 : en), .CEALUMODE(1'b0), .CECTRL(1'b0), .CECARRYIN(1'b0),
++    .CEINMODE(en),
++    .RSTA(1'b0), .RSTB(1'b0), .RSTC(1'b0), .RSTD(1'b0), .RSTM(1'b0), .RSTP(1'b0),
++    .RSTALLCARRYIN(1'b0), .RSTALUMODE(1'b0), .RSTCTRL(1'b0), .RSTINMODE(1'b0),
++    .ACIN(30'd0), .BCIN(18'd0), .PCIN(pcin), .CARRYCASCIN(1'b0), .MULTSIGNIN(1'b0),
++    .ACOUT(), .BCOUT(), .PCOUT(pcout), .P(pf), .CARRYCASCOUT(), .MULTSIGNOUT(), .CARRYOUT(),
++    .OVERFLOW(), .UNDERFLOW(), .PATTERNDETECT(), .PATTERNBDETECT(), .XOROUT());
++  assign p  = pf[23:0];
++  assign pw = pf;
++endmodule
+diff --git a/rtl/top/otpu_slice.sv b/rtl/top/otpu_slice.sv
+index 61727f54..6d622fae 100644
+--- a/rtl/top/otpu_slice.sv
++++ b/rtl/top/otpu_slice.sv
+@@ -49,6 +49,7 @@ module otpu_slice
+   parameter int MXU_IMPL   = 2,       // MXU dot product: 2 systolic, the only one (docs/mxu_systolic.md)
+   parameter int MXU_CL     = 16,      // cascade chain length
+   parameter bit MXU_P2     = 1'b0, // experimental second ordered A/B feed (wide native board)
++  parameter bit MXU_P4     = 1'b0, // packed FP4: third and fourth ordered feeds (needs MXU_P2)
+   parameter bit MXU_FIFO_URAM = 1'b0, // synchronous first+second weight/scale FIFOs
+   parameter int MXU_E      = 0,       // MXU epilogue lanes (0: MCOLS / 2; otpu_mxu E)
+   parameter int QUANT_XD   = 1024,    // quantizer row buffer chunks (0: two passes over TMEM; otpu_quant XD)
+@@ -103,6 +104,15 @@ module otpu_slice
+   output logic [31:0]   b2_addr,
+   input  logic          b2_rdy, b2_rvalid,
+   input  logic [D*8-1:0] b2_rdata,
++  // MXU_P4: feeds 3 and 4 (index 0, 1), as a2 / b2
++  output logic [1:0]          a34_req,
++  output logic [1:0][31:0]    a34_addr,
++  input  logic [1:0]          a34_rdy, a34_rvalid,
++  input  logic [1:0][255:0]   a34_rdata,
++  output logic [1:0]          b34_req,
++  output logic [1:0][31:0]    b34_addr,
++  input  logic [1:0]          b34_rdy, b34_rvalid,
++  input  logic [1:0][D*8-1:0] b34_rdata,
+   input  logic          a_rdy,
+   input  logic          b_rdy,
+   input  logic          sw_rdy,
+@@ -505,7 +515,7 @@ module otpu_slice
+     .ss_y_v, .ss_y_d, .ss_o_v, .ss_o_d);
+ 
+   otpu_mxu #(.D(D), .MCOLS(MCOLS), .ROWS(ACT_ROWS), .DEPTH(FIFO_DEPTH), .LANES(ULANES), .IMPL(MXU_IMPL),
+-             .CL(MXU_CL), .E(MXU_E), .P2(MXU_P2), .FIFO_URAM(MXU_FIFO_URAM), .SID(SID)) u_mxu (
++             .CL(MXU_CL), .E(MXU_E), .P2(MXU_P2), .P4(MXU_P4), .FIFO_URAM(MXU_FIFO_URAM), .SID(SID)) u_mxu (
+     .clk, .rst(rst_mxu), .start(ustart[U_MXU]), .go(urel), .cmd(ucmd[U_MXU]), .rdy(r_mxu), .done(d_mxu),
+     .computing(mxu_pop), .pf_level(mxu_level), .pf_starve(mxu_starve), .pf_block(mxu_block),
+     .pf_u(mxu_u), .pf_uv(mxu_uv),
+@@ -515,6 +525,8 @@ module otpu_slice
+     .b_rdata(b_rdata_i),
+     .a2_req, .a2_addr, .a2_gnt(a2_rdy), .a2_rvalid, .a2_rdata,
+     .b2_req, .b2_addr, .b2_gnt(b2_rdy), .b2_rvalid, .b2_rdata,
++    .a34_req, .a34_addr, .a34_gnt(a34_rdy), .a34_rvalid, .a34_rdata,
++    .b34_req, .b34_addr, .b34_gnt(b34_rdy), .b34_rvalid, .b34_rdata,
+     .t_ren(mxu_ren), .t_raddr(mxu_raddr), .t_rdata(r_data[P_MXU][ULANES-1:0]),
+     .t_wen(mxu_wen), .t_waddr(mxu_waddr), .t_wdata(mxu_wdata), .t_gnt(gnt[G_MXU]));
+ 
+@@ -973,7 +985,8 @@ module otpu_slice
+   // within +-0.07% at m4 on decode, a tiled prompt run and a MoE step, signs mixed)
+   assign b_rdy_i   = !b_req || b_rdy;
+   assign rd_idle_i = rd_idle && !a_req && !(b_req && !b_we) && !b_rvalid_i &&
+-                     !(MXU_P2 && (a2_req || b2_req || b2_rvalid));
++                     !(MXU_P2 && (a2_req || b2_req || b2_rvalid)) &&
++                     !(MXU_P4 && (|a34_req || |b34_req || |b34_rvalid));
+   always_ff @(posedge clk) begin : pb_reg
+     if (sys_rst) b_req <= 1'b0;
+     else if (b_rdy_i) b_req <= b_req_c;
+diff --git a/tests/rtl/tb_mxu_p4.sv b/tests/rtl/tb_mxu_p4.sv
+new file mode 100644
+index 00000000..95806618
+--- /dev/null
++++ b/tests/rtl/tb_mxu_p4.sv
+@@ -0,0 +1,173 @@
++// MXU P4 boundary: real four-column array (otpu_pe4, two FP4 products a DSP) + finite FIFOs,
++// registered ACT/TMEM. Four independent ordered ideal DRAM services, each up to 128 B/core cycle.
++// This is intentionally not a board/native/HBM bandwidth model.
++module tb_mxu_p4;
++  import otpu_pkg::*;
++  parameter bit P2 = 1;
++  parameter bit P4 = 1;
++  parameter bit URAM = 0;
++  parameter int DEPTH = 256;
++  localparam int D = 128, C = 4, L = 8, AB = 256, TW = 65536;
++  logic clk = 0, rst = 1, start = 0, go = 0;
++  always #5 clk = ~clk;
++  cmd_t cmd, commands[64];
++  logic rdy, done, computing;
++  logic [15:0] act_blk, act_blk2;
++  logic [C-1:0] act_hi, act_ren;
++  logic [7:0] act_grp;
++  logic [C*D*8-1:0] act_data;
++  logic [C*64-1:0] act_scale;
++  logic [L-1:0] t_ren, t_wen;
++  logic [L-1:0][31:0] t_raddr, t_rdata, t_waddr, t_wdata;
++  logic t_gnt;
++  logic [3:0] ar, br, ag, bg, av = 0, bv = 0;
++  logic [3:0][31:0] aa, ba;
++  logic [3:0][255:0] ad;
++  logic [3:0][D*8-1:0] bd;
++  logic [D*8-1:0] acts[C*AB];
++  logic [63:0] scales[C*AB];
++  logic [31:0] tm[TW];
++  byte unsigned dram[1<<27];
++  int cycles = 0, lat = 2, stall = 0, ncmd = 1, nb, fd, rc;
++  int ac[4], bc[4], apop[4], bpop[4], writes = 0, dones = 0;
++  int aq[4][$], bq[4][$], atime[4][$], btime[4][$];
++  logic [31:0] rng = 32'h12345678;
++  string dir;
++  logic [63:0] trace_hash = 64'hc0decafe12345678;
++  function automatic logic [63:0] mix(input logic [63:0] h, input logic [63:0] x);
++    return {h[56:0],h[63:57]} ^ x ^ 64'h9e3779b97f4a7c15;
++  endfunction
++  // Hash all legacy boundary handshakes/addresses/data at every cycle, including
++  // stalls and prefetch-before-go. Invalid payloads are excluded deliberately.
++  always @(posedge clk) if (!rst) begin
++    trace_hash = mix(trace_hash,64'({rdy,done,computing,act_ren,act_hi,act_grp,act_blk,act_blk2}));
++    for (int s = 0; s < 4; s++) begin
++      trace_hash = mix(trace_hash,64'({ar[s],br[s]}));
++      if (ar[s]) trace_hash = mix(trace_hash,64'(aa[s]));
++      if (br[s]) trace_hash = mix(trace_hash,64'(ba[s]));
++    end
++    trace_hash = mix(trace_hash,64'({t_ren,t_wen,t_gnt}));
++    for (int l = 0; l < L; l++) begin
++      if (t_ren[l]) trace_hash = mix(trace_hash,64'(t_raddr[l]));
++      if (t_wen[l]) trace_hash = mix(trace_hash,{t_waddr[l],t_wdata[l]});
++    end
++  end
++  otpu_mxu #(.D(D), .MCOLS(C), .ROWS(C), .DEPTH(DEPTH), .LANES(L), .P2(P2), .P4(P4), .FIFO_URAM(URAM)) dut (
++    .clk, .rst, .start, .go, .cmd, .rdy, .done, .computing,
++    .pf_level(), .pf_starve(), .pf_block(), .pf_u(), .pf_uv(),
++    .act_blk, .act_blk2, .act_hi, .act_grp, .act_ren, .act_data, .act_scale,
++    .a_req(ar[0]), .a_addr(aa[0]), .a_gnt(ag[0]), .a_rvalid(av[0]), .a_rdata(ad[0]),
++    .b_req(br[0]), .b_addr(ba[0]), .b_gnt(bg[0]), .b_rvalid(bv[0]), .b_rdata(bd[0]),
++    .a2_req(ar[1]), .a2_addr(aa[1]), .a2_gnt(ag[1]), .a2_rvalid(av[1]), .a2_rdata(ad[1]),
++    .b2_req(br[1]), .b2_addr(ba[1]), .b2_gnt(bg[1]), .b2_rvalid(bv[1]), .b2_rdata(bd[1]),
++    .a34_req(ar[3:2]), .a34_addr(aa[3:2]), .a34_gnt(ag[3:2]), .a34_rvalid(av[3:2]), .a34_rdata(ad[3:2]),
++    .b34_req(br[3:2]), .b34_addr(ba[3:2]), .b34_gnt(bg[3:2]), .b34_rvalid(bv[3:2]), .b34_rdata(bd[3:2]),
++    .t_ren, .t_raddr, .t_rdata, .t_wen, .t_waddr, .t_wdata, .t_gnt);
++  always_comb begin
++    for (int s = 0; s < 4; s++) begin
++      ag[s] = !rst && ((rng >> (s*4)) % 100 >= stall);
++      bg[s] = !rst && ((rng >> (s*4+2)) % 100 >= stall);
++    end
++    t_gnt = !rst && ((rng >> 11) % 100 >= stall);
++  end
++  always @(posedge clk) begin
++    logic [L-1:0] banks;
++    cycles <= cycles + 1;
++    rng <= {rng[30:0], rng[31] ^ rng[21] ^ rng[1] ^ rng[0]};
++    if (cycles > 5000000) $fatal(1, "timeout");
++    if (!rst) begin
++      if (dut.p2_mode && act_ren[3:2] != 0) $fatal(1, "P2 reads ACT2/3");
++      for (int j = 0; j < C; j++) if (act_ren[j]) begin
++        int block_;
++        block_ = act_hi[j] ? int'(act_blk2) : int'(act_blk);
++        if (block_ >= AB || act_grp != 0) $fatal(1, "ACT address");
++        act_data[j*D*8 +: D*8] <= acts[j*AB + block_];
++        act_scale[j*64 +: 64] <= scales[j*AB + block_];
++      end
++      if (t_gnt) begin
++        banks = '0;
++        for (int l = 0; l < L; l++) begin
++          if (t_ren[l]) begin
++            if (t_raddr[l] >= TW) $fatal(1, "TMEM read range");
++            t_rdata[l] <= tm[t_raddr[l]];
++          end
++          if (t_wen[l]) begin
++            if (t_waddr[l] >= TW || banks[t_waddr[l]%L]) $fatal(1, "TMEM write range/bank");
++            banks[t_waddr[l]%L] = 1;
++            tm[t_waddr[l]] <= t_wdata[l]; writes++;
++          end
++        end
++      end
++      if (done) dones++;
++    end
++  end
++  // Registered returns, independently stalled. Requests of each port remain ordered.
++  always @(negedge clk) begin
++    av = 0; bv = 0;
++    if (!rst) for (int s = 0; s < 4; s++) begin
++      int addr_;
++      if (aq[s].size() != 0 && atime[s][0] <= cycles &&
++          ((rng >> (s+7)) % 100 >= stall)) begin
++        addr_ = aq[s].pop_front(); rc = atime[s].pop_front();
++        for (int k = 0; k < 32; k++) ad[s][k*8 +: 8] = dram[addr_+k];
++        av[s] = 1; apop[s]++;
++      end
++      if (bq[s].size() != 0 && btime[s][0] <= cycles &&
++          ((rng >> (s+9)) % 100 >= stall)) begin
++        addr_ = bq[s].pop_front(); rc = btime[s].pop_front();
++        for (int k = 0; k < D; k++) bd[s][k*8 +: 8] = dram[addr_+k];
++        bv[s] = 1; bpop[s]++;
++      end
++    end
++  end
++  always @(posedge clk) if (!rst) for (int s = 0; s < 4; s++) begin
++    if (ar[s]) begin
++      if (!ag[s] || (aa[s]*4 & ~31)+32 > nb) $fatal(1, "A request");
++      aq[s].push_back(int'(aa[s]*4 & ~31)); atime[s].push_back(cycles+lat); ac[s]++;
++    end
++    if (br[s]) begin
++      if (!bg[s] || ba[s]*4+D > nb) $fatal(1, "B request");
++      bq[s].push_back(int'(ba[s]*4)); btime[s].push_back(cycles+lat); bc[s]++;
++    end
++  end
++  initial begin
++    if (!$value$plusargs("dir=%s", dir)) $fatal(1, "dir required");
++    rc = $value$plusargs("lat=%d", lat); rc = $value$plusargs("stall=%d", stall);
++    rc = $value$plusargs("ncmd=%d", ncmd); rc = $value$plusargs("nb=%d", nb);
++    if (nb > (1<<27)) $fatal(1, "DRAM capacity");
++    fd = $fopen({dir,"/dram.bin"}, "rb"); rc = $fread(dram,fd,0,nb); $fclose(fd);
++    if (rc != nb) $fatal(1, "short DRAM");
++    $readmemh({dir,"/act.hex"}, acts); $readmemh({dir,"/scale.hex"}, scales);
++    $readmemh({dir,"/tmem.hex"}, tm); $readmemh({dir,"/cmd.hex"}, commands, 0, ncmd-1);
++    repeat (5) @(negedge clk);
++    rst = 0;
++    for (int c = 0; c < ncmd; c++) begin
++      int begin_, wbegin;
++      while (!rdy) @(negedge clk);
++      begin_ = cycles; wbegin = writes;
++      cmd = commands[c]; start = 1;
++      @(negedge clk); start = 0;
++      // Exercise prefetch before release; no output is allowed before go.
++      repeat (7) begin
++        @(negedge clk);
++        if (writes != wbegin) $fatal(1, "write before go");
++      end
++      go = 1; @(negedge clk); go = 0;
++      while (!done) @(negedge clk);
++      $display("RESULT cmd=%0d cycles=%0d a0=%0d b0=%0d a1=%0d b1=%0d a2=%0d b2=%0d a3=%0d b3=%0d writes=%0d mode=%0d p4=%0d",
++                c, cycles-begin_, ac[0], bc[0], ac[1], bc[1], ac[2], bc[2], ac[3], bc[3], writes,
++                dut.p2_mode, dut.p4_mode);
++      @(negedge clk);
++    end
++    repeat (5) @(negedge clk);
++    if (dones != ncmd) $fatal(1, "completion");
++    for (int s = 0; s < 4; s++)
++      if (ac[s] != apop[s] || bc[s] != bpop[s]) $fatal(1, "read leak, stream %0d", s);
++    fd = $fopen({dir,"/got.hex"}, "w");
++    for (int t = 0; t < TW; t++) $fdisplay(fd,"%08x",tm[t]);
++    $fclose(fd);
++    $display("TRACE hash=%016h cycles=%0d",trace_hash,cycles);
++    $display("PASS P2=%0d P4=%0d commands=%0d writes=%0d",P2,P4,ncmd,writes);
++    $finish;
++  end
++endmodule
+diff --git a/tests/test_mxu_p4.py b/tests/test_mxu_p4.py
+new file mode 100644
+index 00000000..8fccb2c3
+--- /dev/null
++++ b/tests/test_mxu_p4.py
+@@ -0,0 +1,217 @@
++"""P4 (packed FP4, four M1 streams on the four columns, otpu_pe4) on top of P2: entire TMEM
++uint32 vs unchanged ISA. P4=0 builds the same bench without P4 (P2 only) as the reference.
++
++Run with -s for cycle/stream counters. P4_LARGE=1 enables the three S4 shapes.
++P4_EVIDENCE retains commands, input snapshots, stdout and the cycle table.
++"""
++import hashlib
++import dataclasses
++import json
++import os
++from pathlib import Path
++import re
++import shutil
++import subprocess
++
++import numpy as np
++import pytest
++
++from opentpu import Config, isa as I, quant as Q
++from opentpu.isasim import Machine
++from opentpu import rtlsim
++
++ROOT = Path(__file__).resolve().parents[1]
++D, AB, TW = 128, 256, 65536
++
++
++@pytest.fixture(scope="session", params=[1, 0])
++def p2_exe(request, tmp_path_factory):
++    assert shutil.which("verilator"), "Verilator is required (no skips)"
++    p2 = request.param
++    # Explicit -j 4: never use the library's default -j 0 on the shared machine.
++    rtlsim.VFLAGS = ["--binary", "--timing", "-j", os.getenv("P2_BUILD_JOBS", "4"), "-O1", "-CFLAGS", "-O1",
++                     "-Wno-fatal", "-Wno-WIDTHEXPAND", "-Wno-WIDTHTRUNC"]
++    sources = [ROOT / "rtl" / p for p in
++               ["vpu/otpu_fp.sv", "vpu/otpu_fpipe.sv", "top/otpu_pkg.sv",
++                "mxu/otpu_mxu.sv", "tech/generic/otpu_tech_dsp.sv",
++                "tech/generic/otpu_tech_ram.sv"]] + [ROOT / "tests/rtl/tb_mxu_p4.sv"]
++    return p2, rtlsim.build("tb_mxu_p4", sources, {"P2": 1, "P4": p2, "URAM": int(os.getenv("OTPU_TEST_URAM","0"))})
++
++
++def _hex(path, words, width=8):
++    path.write_text("\n".join(f"{int(w):0{width}x}" for w in words) + "\n")
++
++
++def exercise(exe, tmp_path, *, n=17, kb=3, fmt="fp4", m=1, k0=0,
++             flags=None, lat=2, stall=0, mixed=False, pair=None, corners=False, mixed_formats=False):
++    p4, binary = exe
++    flags = flags or {}
++    pair = (fmt != "int8" and m <= 2) if pair is None else pair
++    seed = n + kb * 100 + m * 7
++    rng = np.random.default_rng(seed)
++    # Real QACT prepares ACT data and records. Sign changes keep equal Sa for PAIR,
++    # while distinct ACT rows catch accidental reads of ACT2/3 in P2 M1.
++    cfg = Config(S=1, D=D, MCOLS=4, ACT_BLOCKS=AB, TMEM_WORDS=max(TW,4*kb*D),
++                 DRAM_BYTES=1 << max(20, (n * kb * D + 2**20).bit_length()), PAIR=True)
++    x = rng.standard_normal((1,kb*D)).astype(np.float32)
++    sign = np.where(np.arange(kb*D)%2, -1, 1).astype(np.float32)
++    x = np.concatenate([x, -x, x*sign, -x*sign])
++    data, scales = Q.quantize_mxu(rng.standard_normal((n,(kb+k0)*D)).astype(np.float32),fmt,D)
++    # Streamed weight address is already at k0, the scale row retains its k0 field.
++    if corners:
++        values=np.array([0xbf400000,0,0x80000000,1,0x7fffff,0x800000,
++                         0x7f7fffff,0x7f800000,0x7fc00000],np.uint32)
++        scales[:,:4] = np.resize(values,n)[:,None].view(np.uint8)
++    if flags.get('rsc'): scales = scales[:,:4].copy()
++    data = data[:, k0*(D if fmt == "int8" else D//2):]
++    rs = ((data.shape[1]+D-1)//D)*D + D
++    srs = scales.shape[1] + (16 if fmt == "nvfp4" else 8 if fmt != "int8" else 4)
++    wa = max(1 << 16, ((x.nbytes + D-1)//D)*D)
++    assert x.nbytes <= wa
++    sa = ((wa+n*rs+127)//128)*128 + 128
++    nb = 1 << max(20,(sa+n*srs+128).bit_length())
++    cfg = dataclasses.replace(cfg,DRAM_BYTES=nb)
++    dram = np.zeros(nb,np.uint8)
++    for row in range(n):
++        dram[wa+row*rs:wa+row*rs+data.shape[1]] = data[row]
++        dram[sa+row*srs:sa+row*srs+scales.shape[1]] = scales[row]
++    dram[:x.nbytes] = x.view(np.uint8).reshape(-1)
++    init = Machine(cfg,[[I.ld(0,0,x.size),I.qact(0,4,1,kb,kb*D),I.halt()]],[dram]).run().slices[0]
++    init.tmem = np.zeros(TW,np.uint32)
++    init.cfg = dataclasses.replace(cfg,TMEM_WORDS=TW)
++    init.tmem[:] = rng.standard_normal(TW).astype(np.float32).view(np.uint32)
++    out, alpha = 32768, 20480
++    if out + (m-1)*(n+8) + n > TW:
++        out = 8192
++    assert out + (m-1)*(n+8) + n <= TW
++    init.tmem[alpha] = np.float32(-1.5).view(np.uint32)
++    cmd = I.mm(wa,sa,out,n,kb,rs,n+8,m,1,srs,wf=Q.mxu_wf(fmt),pair=pair,k0=k0,**flags)
++    cmds = [cmd]
++    if mixed:
++        # All commands share snapshots, execute back-to-back without resetting FIFOs.
++        cmds += [I.mm(wa,sa,out,n,kb,rs,n+8,mm,1,srs,wf=Q.mxu_wf(fmt),pair=pp,k0=k0,
++                      acc=True) for mm,pp in [(4,False),(1,pair),(2,pair),(1,pair)]]
++    if mixed_formats:
++        cmds += [I.mm(wa,sa,out,n,kb,rs,n+8,1,1,srs,wf=I.W8,acc=True),
++                 dataclasses.replace(cmd,flags=cmd.flags|I.F_ACC)]
++    if 'ascale' in flags:
++        # ASCALE shares one alpha; the second synthetic result slot must not read alpha+1.
++        init.tmem[flags['ascale']] = np.float32(-1.5).view(np.uint32)
++    tmp_path.mkdir(parents=True,exist_ok=True)
++    dram.tofile(tmp_path / 'dram.bin')
++    _hex(tmp_path/'tmem.hex',init.tmem)
++    blocks=init.act.reshape(4,AB,D).view(np.uint8)
++    _hex(tmp_path/'act.hex',(int.from_bytes(a.tobytes(),'little') for a in blocks.reshape(-1,D)),D*2)
++    records=(init.ascale.view(np.uint32).astype(np.uint64) |
++             (init.adoff.astype(np.uint64) << np.arange(32,64,8,dtype=np.uint64)).sum(-1))
++    _hex(tmp_path/'scale.hex',records.reshape(-1),16)
++    _hex(tmp_path/'cmd.hex',((I.MM << 232) | (c.flags << 224) |
++                            sum(int(w) << (32*(6-j)) for j,w in enumerate(c.w)) for c in cmds),60)
++    initial_tmem = init.tmem.copy()
++    for c in cmds:
++        init._mm(c)
++    result = rtlsim.run_sim([binary,f'+dir={tmp_path}',f'+nb={nb}',f'+lat={lat}',
++                             f'+stall={stall}',f'+ncmd={len(cmds)}'],timeout=300)
++    stdout=result.stdout+result.stderr
++    (tmp_path/'run.log').write_text(stdout)
++    assert result.returncode == 0 and 'PASS' in stdout, stdout[-6000:]
++    got = np.array([int(x,16) for x in (tmp_path/'got.hex').read_text().split()],np.uint32)
++    bad = np.flatnonzero(got != init.tmem)
++    assert not len(bad), f'{len(bad)} TMEM mismatches: '+str([(int(i),hex(int(got[i])),hex(int(init.tmem[i]))) for i in bad[:8]])+'\n'+stdout
++    lines=[dict(zip(['cmd','cycles','a0','b0','a1','b1','a2','b2','a3','b3','writes','mode','p4'],map(int,r)))
++           for r in re.findall(r'RESULT cmd=(\d+) cycles=(\d+) a0=(\d+) b0=(\d+) a1=(\d+) b1=(\d+) a2=(\d+) b2=(\d+) a3=(\d+) b3=(\d+) writes=(\d+) mode=(\d+) p4=(\d+)',stdout)]
++    assert len(lines) == len(cmds)
++    adv=(kb+1)//2 if pair else kb if fmt == 'int8' else (kb+1)//2
++    for i,line in enumerate(lines):
++        prev=lines[i-1] if i else dict(b0=0,b1=0,b2=0,b3=0,writes=0)
++        c=cmds[i]
++        wf = (c.flags >> I.WF_SHIFT) & 3
++        adv = kb if wf == I.W8 else (kb+1)//2
++        accelerated=((c.w[5]>>16)&255)==1 and not c.flags&I.F_RMAX and not(c.flags&I.F_RSC and not c.flags&I.F_UNIT) and (wf==I.W8 or (wf==I.W4F and c.flags&I.F_PAIR)) and n>=2
++        packed=bool(p4 and accelerated and wf==I.W4F and n>=4)
++        assert line['mode'] == accelerated and line['p4'] == packed
++        q=(n+3)//4
++        n2=max(0,min(q,n-2*q)); n3=max(0,n-3*q)
++        if packed: exp=(q,q,n2,n3)
++        elif accelerated: exp=(n//2,n-n//2,0,0)
++        else: exp=(n,0,0,0)
++        for s_,e_ in enumerate(exp):
++            assert line[f'b{s_}']-prev[f'b{s_}'] == e_*adv, (s_,line,exp)
++        rows = (c.w[5] >> 16) & 255
++        assert line['writes']-prev['writes'] == n*rows + (rows if c.flags & I.F_RMAX else 0)
++    record=dict(uram=int(os.getenv("OTPU_TEST_URAM","0")),n=n,k=kb*D,fmt=fmt,m=m,k0=k0,flags=flags,lat=lat,stall=stall,p4=p4,
++                results=lines,words_checked=TW,
++                boundary_trace=re.search(r'TRACE hash=(\w+) cycles=(\d+)',stdout).groups(),mixed=mixed,corners=corners,mixed_formats=mixed_formats,
++                input_sha256=hashlib.sha256(dram.tobytes()+initial_tmem.tobytes()+
++                                            blocks.tobytes()+records.tobytes()).hexdigest(),
++                output_sha256=hashlib.sha256(got.tobytes()).hexdigest())
++    print(json.dumps(record))
++    if os.environ.get('P4_EVIDENCE'):
++        target=Path(os.environ['P4_EVIDENCE']); target.mkdir(parents=True,exist_ok=True)
++        with (target/'cycles.jsonl').open('a') as f: f.write(json.dumps(record)+'\n')
++    return record
++
++
++@pytest.mark.parametrize('fmt', ['fp4','int8'])
++@pytest.mark.parametrize('n,kb', [(1,1),(2,1),(3,3),(4,1),(5,3),(6,2),(7,5),(8,4),(9,255),(13,3),(16,32),(17,5)])
++def test_p4_shapes(p2_exe,tmp_path,fmt,n,kb):
++    exercise(p2_exe,tmp_path,n=n,kb=kb,fmt=fmt)
++
++
++@pytest.mark.parametrize('fmt', ['fp4','int8'])
++@pytest.mark.parametrize('m', [2,4])
++def test_p4_legacy(p2_exe,tmp_path,fmt,m):
++    exercise(p2_exe,tmp_path,fmt=fmt,m=m)
++
++
++@pytest.mark.parametrize('fmt', ['fp4','int8'])
++@pytest.mark.parametrize('flag', ['acc','ascale','unit','rmax'])
++def test_p4_epilogue(p2_exe,tmp_path,fmt,flag):
++    flags={'acc':True,'unit':True,'ascale':20480} if flag=='ascale' else {flag:True}
++    exercise(p2_exe,tmp_path,fmt=fmt,flags=flags,k0=2)
++
++
++@pytest.mark.parametrize('fmt', ['fp4','int8'])
++@pytest.mark.parametrize('lat,stall', [(40,20),(80,40),(150,20),(200,40)])
++def test_p4_switches(p2_exe,tmp_path,fmt,lat,stall):
++    exercise(p2_exe,tmp_path,fmt=fmt,lat=lat,stall=stall,mixed=True)
++
++
++@pytest.mark.parametrize('fmt', ['int4','nvfp4'])
++def test_other_formats_fallback(p2_exe,tmp_path,fmt):
++    exercise(p2_exe,tmp_path,fmt=fmt,k0=2)
++
++
++def test_p4_large(p2_exe,tmp_path):
++    # Opt in without skipped tests: default runs the same path on a small shape.
++    shapes=[(4096,32),(12288,32),(4096,96)] if os.getenv('P4_LARGE') else [(64,8)]
++    for fmt in ['fp4','int8']:
++        for n,kb in shapes:
++            exercise(p2_exe,tmp_path/f'{fmt}_{n}_{kb}',fmt=fmt,n=n,kb=kb)
++
++
++@pytest.mark.parametrize('fmt', ['fp4','int8'])
++def test_p4_rsc_fallback(p2_exe,tmp_path,fmt):
++    exercise(p2_exe,tmp_path,fmt=fmt,flags={'rsc':True})
++
++
++@pytest.mark.parametrize('fmt', ['fp4','int8'])
++def test_p4_special_sw(p2_exe,tmp_path,fmt):
++    exercise(p2_exe,tmp_path,fmt=fmt,corners=True)
++
++
++@pytest.mark.parametrize('fmt', ['fp4','int8'])
++def test_p4_full_fifo_latency(p2_exe,tmp_path,fmt):
++    exercise(p2_exe,tmp_path,fmt=fmt,n=3,kb=255,lat=200,stall=40)
++
++
++def test_p4_format_switch(p2_exe,tmp_path):
++    exercise(p2_exe,tmp_path,fmt='fp4',mixed_formats=True,lat=80,stall=40)
++
++
++@pytest.mark.parametrize('m', [2,4])
++def test_p4_large_legacy(p2_exe,tmp_path,m):
++    shapes=[(4096,32),(12288,32),(4096,96)] if os.getenv('P4_LARGE') else [(64,8)]
++    for fmt in ['fp4','int8']:
++        for n,kb in shapes:
++            exercise(p2_exe,tmp_path/f'{fmt}_{m}_{n}_{kb}',fmt=fmt,m=m,n=n,kb=kb)

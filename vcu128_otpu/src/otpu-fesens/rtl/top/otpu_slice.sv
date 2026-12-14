@@ -48,6 +48,10 @@ module otpu_slice
   parameter int WPB        = 2,       // TMEM writes per bank per cycle
   parameter int MXU_IMPL   = 2,       // MXU dot product: 2 systolic, the only one (docs/mxu_systolic.md)
   parameter int MXU_CL     = 16,      // cascade chain length
+  parameter bit MXU_P2     = 1'b0, // experimental second ordered A/B feed (wide native board)
+  parameter bit MXU_P4     = 1'b0, // packed FP4: third and fourth ordered feeds (needs MXU_P2)
+  parameter bit CHASH      = 1'b1, // the channel map (otpu_native_dram), for MXU_P4's direct feeds
+  parameter bit MXU_FIFO_URAM = 1'b0, // synchronous first+second weight/scale FIFOs
   parameter int MXU_E      = 0,       // MXU epilogue lanes (0: MCOLS / 2; otpu_mxu E)
   parameter int QUANT_XD   = 1024,    // quantizer row buffer chunks (0: two passes over TMEM; otpu_quant XD)
   parameter int VPU_CL     = (LANES >= 8) ? LANES / 4 : 1,  // VPU lanes with the composite functions
@@ -93,6 +97,22 @@ module otpu_slice
   input  logic [31:0]   ld_n,
   output logic          ld_busy,
   // DRAM
+  output logic          a2_req,
+  output logic [31:0]   a2_addr,
+  input  logic          a2_rdy, a2_rvalid,
+  input  logic [255:0]  a2_rdata,
+  output logic          b2_req,
+  output logic [31:0]   b2_addr,
+  input  logic          b2_rdy, b2_rvalid,
+  input  logic [D*8-1:0] b2_rdata,
+  // MXU_P4: feeds 3 and 4 (index 0, 1) straight on their channels' native read ports
+  // ([feed][channel]: the board's read contexts 3 and 4), and their idle
+  output logic [1:0][1:0]        s34_cvalid,
+  input  logic [1:0][1:0]        s34_cready,
+  output logic [1:0][1:0][24:0]  s34_caddr,
+  input  logic [1:0][1:0]        s34_rvalid,
+  input  logic [1:0][1:0][511:0] s34_rdata,
+  output logic [1:0]             s34_rd_idle,
   input  logic          a_rdy,
   input  logic          b_rdy,
   input  logic          sw_rdy,
@@ -495,7 +515,7 @@ module otpu_slice
     .ss_y_v, .ss_y_d, .ss_o_v, .ss_o_d);
 
   otpu_mxu #(.D(D), .MCOLS(MCOLS), .ROWS(ACT_ROWS), .DEPTH(FIFO_DEPTH), .LANES(ULANES), .IMPL(MXU_IMPL),
-             .CL(MXU_CL), .E(MXU_E), .SID(SID)) u_mxu (
+             .CL(MXU_CL), .E(MXU_E), .P2(MXU_P2), .P4(MXU_P4), .CHASH(CHASH), .FIFO_URAM(MXU_FIFO_URAM), .SID(SID)) u_mxu (
     .clk, .rst(rst_mxu), .start(ustart[U_MXU]), .go(urel), .cmd(ucmd[U_MXU]), .rdy(r_mxu), .done(d_mxu),
     .computing(mxu_pop), .pf_level(mxu_level), .pf_starve(mxu_starve), .pf_block(mxu_block),
     .pf_u(mxu_u), .pf_uv(mxu_uv),
@@ -503,6 +523,12 @@ module otpu_slice
     .a_req(mxu_areq), .a_addr(mxu_aaddr), .a_gnt(mxu_agnt), .a_rvalid, .a_rdata,
     .b_req(mxu_breq), .b_addr(mxu_baddr), .b_gnt(mxu_bgnt), .b_rvalid(b_rvalid_i && !b_rtag_i),
     .b_rdata(b_rdata_i),
+    .a2_req, .a2_addr, .a2_gnt(a2_rdy), .a2_rvalid, .a2_rdata,
+    .b2_req, .b2_addr, .b2_gnt(b2_rdy), .b2_rvalid, .b2_rdata,
+    // the feeds' scale reads wait for the slice's writes; their reused beats drop as the board's
+    // a_flush of the P2 frontend (a run's reset, a load, a WAITW held)
+    .s34_cvalid, .s34_cready, .s34_caddr, .s34_rvalid, .s34_rdata,
+    .s34_write_idle(wr_idle), .s34_aflush(rst || ld_start || a_inval), .s34_rd_idle,
     .t_ren(mxu_ren), .t_raddr(mxu_raddr), .t_rdata(r_data[P_MXU][ULANES-1:0]),
     .t_wen(mxu_wen), .t_waddr(mxu_waddr), .t_wdata(mxu_wdata), .t_gnt(gnt[G_MXU]));
 
@@ -884,29 +910,31 @@ module otpu_slice
     cgl_q = ok[G_COLL];
   end
 
-  // ---- the SW port's output register (docs/asic.md "The ports"): the QST writes leave the slice
-  // from flip-flops, not through the quantizer's scale-row words and the TMEM grant (on the card
-  // the quantizer -> the DRAM adapter's gather registers: 5-14 levels, 4-7 ns of route; -0.260 ns
-  // in an r2 candidate, -0.092 ns in an r2.1 one). The register takes a write when it is empty or
-  // drains this cycle (sw_rdy_i, what the arbiters see: sw_rdy does not depend on sw_req), and a
-  // write in it counts as one the DRAM has not taken (wr_idle_i), so a QST, a HALT CHAIN and a
-  // WAITW timeout still end only once the DRAM has every write (and a write in port B's output
-  // register, below, counts the same). sw_req is its valid bit: outside the slice, every write it
-  // gave is taken once wr_idle && !sw_req && !(b_req && b_we) (otpu_board's STATUS WR_IDLE and
-  // go_ok). Only the loader's reset clears it: a write the quantizer gave before a run's reset
-  // (rst) still goes out, as one in the DRAM's queues does. The units and the arbiters read the
-  // DRAM's sw_rdy and wr_idle only through it (tests/test_target.py)
+  // ---- the SW port's output register and spare entry (docs/asic.md "The ports"). The arbiter
+  // gets ready from the spare valid register, which keeps DRAM backpressure off the quantizer's
+  // enable. The spare entry stays behind the output word. sw_req covers all pending SW writes
+  // for the board's STATUS WR_IDLE and go_ok. A QST, HALT CHAIN or WAITW timeout also waits for
+  // port B's write register and DRAM idle. Accepted writes survive a run reset until the loader
+  // asserts sys_rst.
   wire  sw_req_c = q_areq && q_awe;
-  logic sw_v;
-  assign sw_rdy_i  = !sw_v || sw_rdy;
+  logic sw_v, sw_spare_v;
+  logic [67:0] sw_spare;
+  assign sw_rdy_i  = !sw_spare_v;
   assign wr_idle_i = wr_idle && !sw_v && !(b_req && b_we);
   assign sw_req    = sw_v;
   always_ff @(posedge clk) begin : sw_reg
-    if (sys_rst) sw_v <= 1'b0;
-    else if (sw_rdy_i) sw_v <= sw_req_c;
-    if (sw_rdy_i && sw_req_c) begin
-      sw_addr <= q_aaddr; sw_wdata <= q_awdata; sw_be <= q_abe;
+    if (sys_rst) begin
+      sw_v <= 1'b0;
+      sw_spare_v <= 1'b0;
+    end else if (!sw_v || sw_rdy) begin
+      sw_v <= sw_spare_v || sw_req_c;
+      sw_spare_v <= 1'b0;
+    end else if (sw_req_c) begin
+      sw_spare_v <= 1'b1;
     end
+    if (!sw_v || sw_rdy)
+      {sw_addr, sw_wdata, sw_be} <= sw_spare_v ? sw_spare : {q_aaddr, q_awdata, q_abe};
+    if (!sw_spare_v) sw_spare <= {q_aaddr, q_awdata, q_abe};
   end : sw_reg
 `ifndef SYNTHESIS
   // the arbiters withhold the quantizer's grant while the port cannot take its write
@@ -960,7 +988,9 @@ module otpu_slice
   // (tests/test_target.py). One cycle more each way costs nothing measurable (co-simulated:
   // within +-0.07% at m4 on decode, a tiled prompt run and a MoE step, signs mixed)
   assign b_rdy_i   = !b_req || b_rdy;
-  assign rd_idle_i = rd_idle && !a_req && !(b_req && !b_we) && !b_rvalid_i;
+  assign rd_idle_i = rd_idle && !a_req && !(b_req && !b_we) && !b_rvalid_i &&
+                     !(MXU_P2 && (a2_req || b2_req || b2_rvalid)) &&
+                     !(MXU_P4 && !(&s34_rd_idle));
   always_ff @(posedge clk) begin : pb_reg
     if (sys_rst) b_req <= 1'b0;
     else if (b_rdy_i) b_req <= b_req_c;

@@ -1,0 +1,9 @@
+loading Qwen3.5-9B onto openTPU (board) ...
+weights: fp4, head int8
+config: S=4 D=128 MCOLS=4 LANES=8 ACT_BLOCKS=128 ACT_ROWS=4 PAIR+DSTEP+STREAM, DRAM 2048 MiB, hash f83fc219
+loaded in 147.6 s (the image read from the image cache in 3.1 s)
+The capital of France is **Paris**.
+
+Located in the north-central part of
+[TTFT 2.59s; prefill 19 tokens, 7.34 (device 28.5) tok/s; decode 16 tokens, 20.93 (device 22.4) tok/s, 8.92 Mcycles/token at 200 MHz; context 34/2048, stopped at max_new]
+(stopped at max_new=16 tokens · /continue or raise --max-new)

@@ -27,10 +27,11 @@ SEED = int(os.environ.get("SEED", "1"))
 OUT = Path(os.environ.get("HBM_OUT", "."))
 TAG = os.environ.get("HBM_TAG", "sys")
 CLK_PS = int(os.environ.get("SYS_CLK_PS", "10000"))     # ускоритель: 100 МГц
-XCLK_PS = 6400                                           # 156,25 МГц
+XCLK_PS = int(os.environ.get("SYS_XCLK_PS", "6400"))      # 156,25 МГц по умолчанию
 UCLK_PS = int(os.environ.get("SYS_UCLK_PS", "4444"))     # 225 МГц
 NS = int(os.environ.get("HBM_NS", "1"))                  # AXI-портов на native-порт
 NA = 2 * NS
+FAST = os.environ.get("HBM_FAST", "0") == "1"   # otpu_hbm_port AXI_FAST: модель HBM в такте aclk
 FULL = (1 << 64) - 1
 XBASE = 1 << (27 + PCB)                                  # окно XDMA: верхняя половина канала
 
@@ -188,7 +189,7 @@ class Env:
         d, m = self.dut, self.model
         now = 0
         while not self.stop:
-            await RisingEdge(d.uclk)
+            await RisingEdge(d.aclk if FAST else d.uclk)
             now += 1
             m.drive()
             await ReadOnly()
@@ -198,7 +199,7 @@ class Env:
                     self.t_lastb = get_sim_time("ns")
                     if self.t_firstb is None:
                         self.t_firstb = self.t_lastb
-            if d.c_rdata_valid.value.to_unsigned() == 3:
+            if bin(d.c_rdata_valid.value.to_unsigned()).count("1") >= 2:
                 self.cdiag["rv2"] += 1
 
     async def nloop(self):
@@ -215,6 +216,8 @@ async def setup(dut, cfg, seed):
     cocotb.start_soon(Clock(dut.clk, CLK_PS, unit="ps").start())
     cocotb.start_soon(Clock(dut.xclk, XCLK_PS, unit="ps").start())
     cocotb.start_soon(Clock(dut.uclk, UCLK_PS, unit="ps").start())
+    if FAST:   # aclk = 2 x uclk, фронты совпадают (один MMCM)
+        cocotb.start_soon(Clock(dut.aclk, UCLK_PS // 2, unit="ps").start())
     for s in ("n_cvalid", "n_cwe", "n_caddr", "n_wvalid", "n_wdata", "n_wmask"):
         getattr(dut, s).value = 0
     dut.rst.value = 1
@@ -303,7 +306,7 @@ def status(dut):
 def finish(env, name, extra, errors=()):
     st = status(env.dut)
     errs = list(errors) + env.n.errors + env.model.errors
-    if env.cdiag["rv2"]:
+    if env.cdiag["rv2"] and os.environ.get("HBM_TWO_RETURN", "0") != "1":
         errs.append(f"c_rdata_valid обоих портов: {env.cdiag['rv2']} раз")
     if st["n_err"] or st["err"] or st["perr"] or st["busy"]:
         errs.append(f"состояние в конце: {st}")

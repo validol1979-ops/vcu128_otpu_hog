@@ -364,7 +364,7 @@ async def test_throughput(dut):
            f"read {br:.2f} B/cycle ({br * f:.2f} GB/s); with pauses: write "
            f"{n / cyc_p:.2f}, read {n / cyc_rp:.2f} B/cycle")
     tb.log.info(msg)
-    with open(os.path.join(os.path.dirname(__file__), "out", f"nc{NC}", "throughput.txt"),
+    with open(os.path.join(os.environ.get("ETH40_OUT_DIR", os.path.join(os.path.dirname(__file__), "out")), f"nc{NC}", "throughput.txt"),
               "w") as fh:
         fh.write(msg + "\n")
     assert bw > 12.8 and br > 12.8, msg                   # >= 2 ГБ/с

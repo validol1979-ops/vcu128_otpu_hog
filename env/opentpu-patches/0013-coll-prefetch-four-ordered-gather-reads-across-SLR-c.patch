@@ -1,0 +1,612 @@
+diff --git a/rtl/top/otpu_coll.sv b/rtl/top/otpu_coll.sv
+index 6ed03b36..46f77bed 100644
+--- a/rtl/top/otpu_coll.sv
++++ b/rtl/top/otpu_coll.sv
+@@ -278,10 +278,13 @@ endmodule
+ // register stages away). otpu_coll runs unchanged against it, but its `gnt` is this hub's, from
+ // the hub's own registers: no slice's TMEM grant in the cycle (at S = 1 the grant is the AND of
+ // the slices' grants in the same cycle, a path through every SLR). Each slice's otpu_coll_port
+-// takes the unit's reads and writes and has them granted in its own TMEM, later. A read holds the
+-// unit until its data is back (the unit takes a read's data at its next granted cycle: one read
+-// in flight); writes go to every slice's port, at most F not yet written per port (each port's
+-// pops come back as credits). The unit's ack goes to the slices once every port has written
++// takes the unit's reads and writes and has them granted in its own TMEM, later. At P = 1 a
++// read holds the unit until its data is back. At P > 1 the hub predicts the ISA-defined read
++// stream and reserves P slots from physical issue through virtual consumption. Data enters hd
++// when the matching virtual read is granted; the unit takes it at its next granted cycle.
++// Only one source has outstanding physical reads, preserving response order without tags.
++// Writes go to every slice's port, at most F not yet written per port (each port's pops come
++// back as credits). The unit's ack goes to the slices once every port has written
+ // everything, and a slice's request counts again only after it dropped (the unit is idle two
+ // cycles after its ack; the slices see the ack later). The ISA's rule that a GATHER's source and
+ // destination do not overlap makes the order of a slice's reads and writes free.
+@@ -290,7 +293,8 @@ module otpu_coll_hub
+ #(
+   parameter int S     = 2,
+   parameter int LANES = 8,
+-  parameter int F     = 8               // writes a port holds
++  parameter int F     = 8,              // writes a port holds
++  parameter int P     = 4               // reserved prefetch reads (power of two)
+ ) (
+   input  logic                            clk,
+   input  logic                            rst,
+@@ -320,6 +324,9 @@ module otpu_coll_hub
+   output logic [LANES-1:0][31:0]          x_wd,
+   input  logic [S-1:0]                    x_pop      // a port wrote one (pulse)
+ );
++  initial if (P < 1 || (P & (P - 1)) != 0)
++    $fatal(1, "otpu_coll_hub: P must be a positive power of two");
++  generate if (P == 1) begin : g_serial
+   localparam int CW = $clog2(F + 2);
+   logic                   rd_wait, pend;
+   logic [S-1:0]           blk;            // the slice's request was acknowledged, not yet dropped
+@@ -381,15 +388,177 @@ module otpu_coll_hub
+     if (!rst && ((|x_rv && rd_wait) || (|x_dv && !rd_wait) || $countones(x_rv) > 1))
+       $fatal(1, "otpu_coll_hub: read %b while waiting %0d, data %b", x_rv, rd_wait, x_dv);
+ `endif
++  end else begin : g_prefetch
++    localparam int CW = $clog2(F + 2);
++    localparam int PW = $clog2(P);
++    localparam int NW = $clog2(P + 1);
++    logic [S-1:0] blk;
++    logic [S-1:0][CW-1:0] o;
++    logic pend, active, room, drained;
++    logic [LANES-1:0][31:0] hd;
++    // A reservation lives from physical issue until virtual consumption. Returned entries
++    // occupy the same ring: no response can arrive without its data slot already allocated.
++    logic [LANES-1:0][31:0] data_q [P];
++    logic [PW-1:0] ip, dp, cp;
++    logic [NW-1:0] reserved, returned;
++    // The ISA-defined stream, predicted independently of otpu_coll's virtual progress. Only
++    // one source has outstanding reads, so responses need no tag and remain globally ordered.
++    logic gen_on, switch_wait;
++    logic [31:0] gs, gr, gc, grow;
++    logic [15:0] rows, cols;
++    logic [31:0] src [S], srs [S];
++    logic [S-1:0] gsel;
++    logic [LANES-1:0] gm;
++    logic [LANES-1:0][31:0] ga;
++    wire virtual_read = |u_ren;
++    wire consume = u_gnt && virtual_read;
++    wire response = |x_dv;
++    wire issue = active && gen_on && !switch_wait && reserved < NW'(P);
++    wire start = !active && (&u_req);
++
++    always_comb begin
++      room = 1'b1;
++      drained = 1'b1;
++      for (int k = 0; k < S; k++) begin
++        if (o[k] >= CW'(F)) room = 1'b0;
++        if (o[k] != '0) drained = 1'b0;
++      end
++    end
++    // A virtual read takes an already returned slot into hd. otpu_coll consumes that hd on
++    // its NEXT granted cycle, just as with the serial hub. Its drain cycles ask no new read.
++    assign u_gnt = !rst && room && (!virtual_read || returned != '0);
++    assign u_req = rst ? '0 : x_req & ~blk;
++    for (genvar k = 0; k < S; k++) begin : g_k
++      assign u_cmds[k] = x_cmds[k];
++      assign u_rdata[k] = hd;
++    end
++    assign x_rv = issue && !rst ? gsel : '0;
++    assign x_rm = gm;
++    assign x_ra = ga;
++    assign x_wv = u_gnt && |u_wen;
++    assign x_wm = u_wen;
++    assign x_wa = u_waddr;
++    assign x_wd = u_wdata;
++    assign x_ack = !rst && pend && drained;
++
++    always_ff @(posedge clk) begin
++      if (response)
++        for (int k = 0; k < S; k++) if (x_dv[k]) data_q[dp] <= x_dd[k];
++      if (consume) hd <= data_q[cp];
++      if (rst) begin
++        blk <= '0; o <= '0; pend <= 1'b0; active <= 1'b0;
++        gen_on <= 1'b0; switch_wait <= 1'b0;
++        ip <= '0; dp <= '0; cp <= '0;
++        reserved <= '0; returned <= '0;
++      end else begin
++        if (u_ack) pend <= 1'b1;
++        else if (x_ack) pend <= 1'b0;
++        for (int k = 0; k < S; k++) begin
++          if (u_ack) blk[k] <= 1'b1;
++          else if (!x_req[k]) blk[k] <= 1'b0;
++          o[k] <= o[k] + CW'(x_wv) - CW'(x_pop[k]);
++        end
++        if (x_ack) active <= 1'b0;
++        if (start) begin
++          active <= 1'b1;
++          gen_on <= x_cmds[0].op == OP_GATHER && x_cmds[0].w3[15:0] != 0 &&
++                    x_cmds[0].w3[31:16] != 0;
++          switch_wait <= 1'b0;
++          rows <= x_cmds[0].w3[15:0]; cols <= x_cmds[0].w3[31:16];
++          gs <= '0; gr <= '0; gc <= '0; grow <= x_cmds[0].w1;
++          gsel <= S'(1);
++          for (int k = 0; k < S; k++) begin
++            src[k] <= x_cmds[k].w1;
++            srs[k] <= x_cmds[k].w4;
++          end
++          for (int l = 0; l < LANES; l++) begin
++            gm[l] <= l < int'(x_cmds[0].w3[31:16]);
++            ga[l] <= x_cmds[0].w1 + 32'(l);
++          end
++        end
++        if (issue) begin
++          logic [31:0] nc, nr;
++          ip <= ip + 1'b1;
++          nc = gc + LANES; nr = grow;
++          if (gc + LANES >= 32'(cols)) begin
++            nc = '0;
++            if (gr + 1 == 32'(rows)) begin
++              if (gs + 1 == S) gen_on <= 1'b0;
++              else switch_wait <= 1'b1;
++            end else begin
++              gr <= gr + 1;
++              for (int k = 0; k < S; k++) if (gs == 32'(k)) nr = grow + srs[k];
++            end
++          end
++          gc <= nc; grow <= nr;
++          for (int l = 0; l < LANES; l++) begin
++            gm[l] <= nc + 32'(l) < 32'(cols);
++            ga[l] <= nr + nc + 32'(l);
++          end
++        end
++        // All replies from the old source have crossed back before another source can send
++        // one. Returned-but-unconsumed slots may remain; their reservations are still live.
++        if (switch_wait && reserved == returned) begin
++          logic [31:0] nr;
++          nr = '0;
++          for (int k = 0; k < S; k++) if (gs + 1 == 32'(k)) nr = src[k];
++          gs <= gs + 1; gr <= '0; gc <= '0; grow <= nr;
++          gsel <= gsel << 1;
++          switch_wait <= 1'b0;
++          for (int l = 0; l < LANES; l++) begin
++            gm[l] <= l < int'(cols);
++            ga[l] <= nr + 32'(l);
++          end
++        end
++        if (response) dp <= dp + 1'b1;
++        if (consume) cp <= cp + 1'b1;
++        reserved <= reserved + NW'(issue) - NW'(consume);
++        returned <= returned + NW'(response) - NW'(consume);
++      end
++    end
++`ifndef SYNTHESIS
++    // Metadata is only a proof aid. Hardware responses have no tags: one source at a time.
++    logic [S-1:0] ms [P];
++    logic [LANES-1:0] mm [P];
++    logic [LANES-1:0][31:0] ma [P];
++    always @(posedge clk) if (!rst) begin
++      if (issue) begin ms[ip] <= gsel; mm[ip] <= gm; ma[ip] <= ga; end
++      if (reserved > NW'(P) || returned > reserved ||
++          (response && (reserved == returned || $countones(x_dv) != 1 || x_dv != ms[dp])))
++        $fatal(1, "otpu_coll_hub: invalid prefetch counts/read response");
++      if (start && (reserved != 0 || returned != 0 || gen_on || switch_wait))
++        $fatal(1, "otpu_coll_hub: start before previous prefetch drained");
++      if (consume) begin
++        if (returned == 0 || $countones(u_ren) != $countones(mm[cp]))
++          $fatal(1, "otpu_coll_hub: invalid virtual read");
++        for (int k = 0; k < S; k++) begin
++          if (u_ren[k] != (ms[cp][k] ? mm[cp] : LANES'(0)))
++            $fatal(1, "otpu_coll_hub: virtual source/mask differs from prefetch");
++          for (int l = 0; l < LANES; l++)
++            if (u_ren[k][l] && u_raddr[k][l] != ma[cp][l])
++              $fatal(1, "otpu_coll_hub: virtual address differs from prefetch");
++        end
++      end
++      if (u_ack && (reserved != 0 || returned != 0 || gen_on || switch_wait))
++        $fatal(1, "otpu_coll_hub: ack before prefetch drained");
++      for (int k = 0; k < S; k++)
++        if (o[k] > CW'(F) || (x_pop[k] && o[k] == 0))
++          $fatal(1, "otpu_coll_hub: invalid write credit");
++    end
++`endif
++  end endgenerate
+ endmodule
+ 
+-// A slice's collective port at S > 1 (otpu_board): the hub's reads (one at a time) and writes (a
+-// FIFO of F) presented on the slice's collective TMEM port and granted by the slice's own TMEM
++// A slice's collective port at S > 1 (otpu_board): the hub's reads (up to R reserved globally)
++// and writes (a FIFO of F) presented on the slice's collective TMEM port and granted by its TMEM
+ // arbiter (gnt = gnt_local: the collective group's grant, reads and writes together), the read
+-// data returned the cycle after it is fresh, each written entry returned as a pop.
++// data returned the cycle after it is fresh, each written entry returned as a pop. R = 1 keeps
++// the serial port unchanged. R > 1 queues reads behind the held front request; every new front
++// retains the TMEM input-stage delay, and no held request is replayed after its grant.
+ module otpu_coll_port #(
+   parameter int LANES = 8,
+-  parameter int F     = 8
++  parameter int F     = 8,
++  parameter int R     = 4               // read reservations (power of two)
+ ) (
+   input  logic                    clk,
+   input  logic                    rst,
+@@ -415,6 +584,9 @@ module otpu_coll_port #(
+   input  logic                    gnt_local,
+   output logic                    gnt
+ );
++  initial if (R < 1 || (R & (R - 1)) != 0)
++    $fatal(1, "otpu_coll_port: R must be a positive power of two");
++  generate if (R == 1) begin : g_serial
+   localparam int PW = $clog2(F);         // F a power of two: the pointers wrap
+   // hq: hv's second cycle. The held read is asked from it (TMEM's input stage, release r2,
+   // docs/tmem_nocopy.md 7: every unit's read goes to TMEM a cycle after it forms, the writes a
+@@ -473,4 +645,67 @@ module otpu_coll_port #(
+     if (!rst && ((rv && hv) || (wv && n == (PW+1)'(F) && !wtake)))
+       $fatal(1, "otpu_coll_port: a read while one is held (%0d) or a write into a full FIFO", hv);
+ `endif
++  end else begin : g_prefetch
++    localparam int PW = $clog2(F);
++    localparam int QW = $clog2(R);
++    localparam int NW = $clog2(R + 1);
++    logic hv, hq, got;
++    logic [LANES-1:0] hm;
++    logic [LANES-1:0][31:0] ha;
++    logic [LANES-1:0] rmq [R];
++    logic [LANES-1:0][31:0] raq [R];
++    logic [QW-1:0] qr, qw;
++    logic [NW-1:0] qn;
++    logic [LANES-1:0] fm [F];
++    logic [LANES-1:0][31:0] fa [F], fd [F];
++    logic [PW-1:0] wp, rp;
++    logic [PW:0] n;
++    wire rtake = hv && hq && gnt_local;
++    wire wtake = n != '0 && gnt_local;
++    wire load = (!hv || rtake) && qn != '0;
++    wire direct = (!hv || rtake) && qn == '0 && rv;
++    wire push = rv && !direct;
++
++    assign gnt = gnt_local;
++    assign coll_ren = hv && hq ? hm : '0;
++    assign coll_raddr = ha;
++    assign coll_wen = n != '0 ? fm[rp] : '0;
++    assign coll_waddr = fa[rp];
++    assign coll_wdata = fd[rp];
++
++    always_ff @(posedge clk) begin
++      if (got) dd <= coll_rdata;
++      if (push) begin rmq[qw] <= rm; raq[qw] <= ra; end
++      if (load) begin hm <= rmq[qr]; ha <= raq[qr]; end
++      else if (direct) begin hm <= rm; ha <= ra; end
++      if (wv) begin fm[wp] <= wm; fa[wp] <= wa; fd[wp] <= wd; end
++      if (rst) begin
++        hv <= 1'b0; hq <= 1'b0; got <= 1'b0; dv <= 1'b0; pop <= 1'b0;
++        qr <= '0; qw <= '0; qn <= '0;
++        wp <= '0; rp <= '0; n <= '0;
++      end else begin
++        got <= rtake;
++        dv <= got;
++        pop <= wtake;
++        if (load || direct) begin hv <= 1'b1; hq <= 1'b0; end
++        else if (rtake) begin hv <= 1'b0; hq <= 1'b0; end
++        else if (hv) hq <= 1'b1;
++        if (push) qw <= qw + 1'b1;
++        if (load) qr <= qr + 1'b1;
++        qn <= qn + NW'(push) - NW'(load);
++        if (wv) wp <= wp + 1'b1;
++        if (wtake) rp <= rp + 1'b1;
++        n <= n + (PW+1)'(wv) - (PW+1)'(wtake);
++      end
++    end
++`ifndef SYNTHESIS
++    always @(posedge clk) if (!rst) begin
++      if (qn > NW'(R) || qn + NW'(hv) > NW'(R) ||
++          (push && qn + NW'(hv) == NW'(R) && !rtake))
++        $fatal(1, "otpu_coll_port: read reservation overflow");
++      if (n > (PW+1)'(F) || (wv && n == (PW+1)'(F) && !wtake))
++        $fatal(1, "otpu_coll_port: write FIFO overflow");
++    end
++`endif
++  end endgenerate
+ endmodule
+diff --git a/tests/rtl/tb_gather_prefetch.sv b/tests/rtl/tb_gather_prefetch.sv
+new file mode 100644
+index 00000000..9f470161
+--- /dev/null
++++ b/tests/rtl/tb_gather_prefetch.sv
+@@ -0,0 +1,246 @@
++// Directed/random collective integration test: real engine, hub and slice ports.
++// TMEM reads use one registered cycle, exactly as the slice's synchronous RAM.
++module tb_gather_prefetch;
++  import otpu_pkg::*;
++  parameter int S = 4;
++  parameter int P = 4;
++  parameter int R = P;
++  parameter int XR_MODE = 1;
++  localparam int L = 8, F = 8, WORDS = 8192;
++  logic clk = 0, rst = 1;
++  always #5 clk = ~clk;
++  logic [S-1:0] req, u_req, x_req, x_rv, x_dv, x_pop;
++  cmd_t cmds[S], u_cmds[S], x_cmds[S];
++  logic u_gnt, u_ack, x_ack, x_wv;
++  logic [S-1:0][L-1:0] u_ren;
++  logic [S-1:0][L-1:0][31:0] u_raddr, u_rdata, x_dd;
++  logic [L-1:0] u_wen, x_rm, x_wm;
++  logic [L-1:0][31:0] u_waddr, u_wdata, x_ra, x_wa, x_wd;
++  logic [31:0] mem[S][WORDS], expected[S][WORDS];
++  int cycle = 0, seed = 1, cases = 0, read_count = 0, write_count = 0;
++  int read_pending[S], write_pending[S], max_reads = 0, max_writes = 0;
++  logic [31:0] rng;
++
++  typedef struct packed {
++    logic rv, wv, ack;
++    logic [L-1:0] rm, wm;
++    logic [L-1:0][31:0] ra, wa, wd;
++  } forward_t;
++  typedef struct packed {
++    logic req, dv, pop;
++    cmd_t cmd;
++    logic [L-1:0][31:0] dd;
++  } reverse_t;
++  forward_t local_f[S];
++  reverse_t local_b[S];
++
++  otpu_coll #(.S(S), .LANES(L), .RQ(0)) engine (
++    .clk, .rst, .req(u_req), .cmds(u_cmds), .gnt(u_gnt), .ack(u_ack),
++    .r_en(u_ren), .r_addr(u_raddr), .r_data(u_rdata),
++    .w_en(u_wen), .w_addr(u_waddr), .w_data(u_wdata));
++  otpu_coll_hub #(.S(S), .LANES(L), .F(F), .P(P)) hub (
++    .clk, .rst, .u_req, .u_cmds, .u_gnt, .u_ack, .u_ren, .u_raddr, .u_rdata,
++    .u_wen, .u_waddr, .u_wdata, .x_req, .x_cmds, .x_ack,
++    .x_rv, .x_rm, .x_ra, .x_dv, .x_dd, .x_wv, .x_wm, .x_wa, .x_wd, .x_pop);
++
++  for (genvar k = 0; k < S; k++) begin : slice
++    // Unequal paths deliberately let later source slices return before earlier ones
++    // would have, unless source-switch ordering is enforced by the hub.
++    localparam int XR = XR_MODE == 0 ? 0 : (S == 2 ? (k == 0 ? 0 : 8) :
++                                             (k == 0 ? 0 : k == 1 ? 4 : k == 2 ? 6 : 8));
++    forward_t fp[XR+1];
++    reverse_t bp[XR+1];
++    logic [L-1:0] ren, wen;
++    logic [L-1:0][31:0] ra, rd, wa, wd;
++    logic grant, dv, pop, unused_gnt;
++    logic [L-1:0][31:0] dd;
++    // The board's collective reset reaches each port through its down crossing;
++    // the hub-side pulse registers clear immediately. A held reset must flush
++    // both directions before the hub is released (see reset_all below).
++    logic [XR:0] reset_delay;
++    wire port_rst = reset_delay[XR];
++    assign reset_delay[0] = rst;
++    for (genvar d = 1; d <= XR; d++) begin : reset_crossing
++      initial reset_delay[d] = 1'b1;
++      always_ff @(posedge clk) reset_delay[d] <= reset_delay[d-1];
++    end
++    assign fp[0] = {x_rv[k], x_wv, x_ack, x_rm, x_wm, x_ra, x_wa, x_wd};
++    assign bp[0] = {req[k], dv, pop, cmds[k], dd};
++    for (genvar d = 1; d <= XR; d++) begin : crossing
++      always_ff @(posedge clk) begin
++        if (rst) begin fp[d] <= '0; bp[d] <= '0; end
++        else begin fp[d] <= fp[d-1]; bp[d] <= bp[d-1]; end
++      end
++    end
++    assign local_f[k] = fp[XR];
++    assign local_b[k] = bp[0];
++    assign x_req[k] = bp[XR].req;
++    assign x_cmds[k] = bp[XR].cmd;
++    assign x_dv[k] = bp[XR].dv;
++    assign x_dd[k] = bp[XR].dd;
++    assign x_pop[k] = bp[XR].pop;
++    // Both long deterministic stalls and random stalls; every slice differs.
++    assign grant = !port_rst && ((cycle + 37*k) % 257 >= 43) &&
++                   ((cycle + 11*k) % 53 >= 8) && (rng[(k+3)%32] || rng[(k+13)%32]);
++    otpu_coll_port #(.LANES(L), .F(F), .R(R)) port (
++      .clk, .rst(port_rst), .rv(fp[XR].rv), .rm(fp[XR].rm), .ra(fp[XR].ra),
++      .wv(fp[XR].wv), .wm(fp[XR].wm), .wa(fp[XR].wa), .wd(fp[XR].wd),
++      .dv, .dd, .pop, .coll_ren(ren), .coll_raddr(ra), .coll_rdata(rd),
++      .coll_wen(wen), .coll_waddr(wa), .coll_wdata(wd),
++      .gnt_local(grant), .gnt(unused_gnt));
++    always_ff @(posedge clk) begin
++      if (!port_rst && grant) begin
++        for (int l = 0; l < L; l++) begin
++          if (ren[l]) begin
++            if (ra[l] >= WORDS) $fatal(1, "read out of range %0d", ra[l]);
++            rd[l] <= mem[k][ra[l]];
++          end
++          if (wen[l]) begin
++            if (wa[l] >= WORDS) $fatal(1, "write out of range %0d", wa[l]);
++            mem[k][wa[l]] <= wd[l];
++          end
++        end
++      end
++    end
++  end
++
++  always @(posedge clk) begin
++    int total_pending, active_sources;
++    cycle <= cycle + 1;
++    rng <= {rng[30:0], rng[31] ^ rng[21] ^ rng[1] ^ rng[0]};
++    if (cycle > 1000000) $fatal(1, "timeout S%0d P%0d R%0d", S, P, R);
++    if (rst) begin
++      for (int s = 0; s < S; s++) begin read_pending[s] = 0; write_pending[s] = 0; end
++    end else begin
++      if ($countones(x_rv) > 1) $fatal(1, "multiple physical read sources");
++      for (int s = 0; s < S; s++) begin
++        read_pending[s] += int'(x_rv[s]) - int'(x_dv[s]);
++        write_pending[s] += int'(x_wv) - int'(x_pop[s]);
++        if (read_pending[s] < 0 || read_pending[s] > P)
++          $fatal(1, "read credit violation slice%0d count%0d", s, read_pending[s]);
++        if (write_pending[s] < 0 || write_pending[s] > F)
++          $fatal(1, "write credit violation slice%0d count%0d", s, write_pending[s]);
++        if (read_pending[s] > max_reads) max_reads = read_pending[s];
++        if (write_pending[s] > max_writes) max_writes = write_pending[s];
++        if (x_ack && (read_pending[s] != 0 || write_pending[s] != 0))
++          $fatal(1, "ACK before drain slice%0d reads%0d writes%0d", s, read_pending[s], write_pending[s]);
++        if (x_rv[s]) read_count++;
++      end
++      total_pending = 0;
++      active_sources = 0;
++      for (int s = 0; s < S; s++) begin
++        total_pending += read_pending[s];
++        if (read_pending[s] != 0) active_sources++;
++      end
++      if (total_pending > P || active_sources > 1)
++        $fatal(1, "global read credit/order violation pending%0d sources%0d", total_pending, active_sources);
++      if (x_wv) write_count++;
++    end
++  end
++
++  task automatic initialize_memory(input int salt);
++    for (int s = 0; s < S; s++)
++      for (int a = 0; a < WORDS; a++) begin
++        // Raw, exact words, including NaN/Inf encodings; GATHER performs no FP math.
++        mem[s][a] = (32'h7fc00000 ^ (32'(s+1) * 32'h1234567) ^ 32'(a*17) ^ 32'(salt));
++        expected[s][a] = mem[s][a];
++      end
++  endtask
++
++  task automatic setup(input int rows, input int cols, input bit bar);
++    for (int s = 0; s < S; s++) begin
++      cmds[s] = '0;
++      cmds[s].op = bar ? OP_BAR : OP_GATHER;
++      cmds[s].w1 = 32'(64 + s*192);
++      cmds[s].w2 = 4096;
++      cmds[s].w3 = 32'(rows) | (32'(cols) << 16);
++      cmds[s].w4 = 32'(cols + 7 + s);
++      cmds[s].w5 = 32'(S*cols + 5);
++      cmds[s].w6 = 32'(cols);
++    end
++    if (!bar)
++      for (int d = 0; d < S; d++)
++        for (int s = 0; s < S; s++)
++          for (int r = 0; r < rows; r++)
++            for (int c = 0; c < cols; c++)
++              expected[d][4096 + s*cols + r*(S*cols+5) + c] =
++                expected[s][64 + s*192 + r*(cols+7+s) + c];
++  endtask
++
++  task automatic complete_command(input int delay_salt);
++    logic [S-1:0] done_;
++    int age, first_read, first_write, transactions;
++    done_ = '0;
++    age = 0;
++    first_read = read_count;
++    first_write = write_count;
++    transactions = cmds[0].op == OP_GATHER ?
++      int'(cmds[0].w3[15:0]) * ((int'(cmds[0].w3[31:16]) + L - 1) / L) * S : 0;
++    while (!(&done_)) begin
++      @(negedge clk);
++      for (int s = 0; s < S; s++) begin
++        if (local_f[s].ack) begin done_[s] = 1; req[s] = 0; end
++        else if (!done_[s] && age >= ((s*7 + delay_salt) % 31)) req[s] = 1;
++      end
++      age++;
++      if (age > 40000) $fatal(1, "command timeout rows%0d cols%0d", cmds[0].w3[15:0], cmds[0].w3[31:16]);
++    end
++    // No artificial cooldown: the following command may be presented one local
++    // cycle after ACK. The hub must distinguish old requests still in crossings.
++    if (read_count - first_read != transactions || write_count - first_write != transactions)
++      $fatal(1, "transaction mismatch reads%0d writes%0d expected%0d", read_count-first_read, write_count-first_write, transactions);
++    for (int s = 0; s < S; s++)
++      for (int a = 0; a < WORDS; a++)
++        if (mem[s][a] !== expected[s][a])
++          $fatal(1, "data mismatch case%0d slice%0d addr%0d got%08x want%08x", cases, s, a, mem[s][a], expected[s][a]);
++    cases++;
++  endtask
++
++  task automatic reset_all;
++    @(negedge clk); rst = 1; req = '0;
++    // Max down/up delay is8+8 cycles, plus the port's got/dv stages.
++    // A one-cycle reset is outside the existing board reset contract.
++    repeat (24) @(negedge clk);
++    rst = 0;
++    repeat (12) @(negedge clk);
++  endtask
++
++  initial begin
++    int widths[6] = '{1, 7, 8, 9, 17, 33};
++    int before_abort;
++    if (!$value$plusargs("seed=%d", seed)) seed = 1;
++    rng = 32'(seed) | 32'h10001;
++    req = '0;
++    for (int s = 0; s < S; s++) cmds[s] = '0;
++    reset_all();
++    initialize_memory(seed);
++    setup(0, 0, 1); complete_command(0);
++    setup(0, 7, 0); complete_command(5);
++    setup(3, 0, 0); complete_command(11);
++    for (int w = 0; w < 6; w++) begin
++      for (int rows = 1; rows <= 7; rows += 3) begin
++        setup(rows, widths[w], 0); complete_command(w+rows);
++        setup(rows, widths[(w+3)%6], 0); complete_command(w+2*rows);
++        setup(0, 0, 1); complete_command(w);
++      end
++    end
++    // Stop an active collective with requests, responses and writes in the crossings;
++    // a clean restart must not receive any old response, write, credit or ACK.
++    setup(7, 33, 0);
++    before_abort = read_count;
++    @(negedge clk);
++    req = '1;
++    repeat (70) @(negedge clk);
++    if (engine.st != 1 || read_count == before_abort)
++      $fatal(1, "reset coverage did not interrupt an active GATHER");
++    reset_all();
++    initialize_memory(seed+999);
++    setup(7, 33, 0); complete_command(23);
++    setup(1, 1, 0); complete_command(1);
++    setup(0, 0, 1); complete_command(19);
++    if (P > 1 && max_reads < 2) $fatal(1, "prefetch never had two reads in flight");
++    if (max_writes < 2) $fatal(1, "write backpressure coverage missing");
++    $display("PASS gather S=%0d P=%0d R=%0d XR=%0d seed=%0d cases=%0d reads=%0d writes=%0d max_reads=%0d max_writes=%0d cycles=%0d", S, P, R, XR_MODE, seed, cases, read_count, write_count, max_reads, max_writes, cycle);
++    $finish;
++  end
++endmodule
+diff --git a/tests/test_gather_prefetch.py b/tests/test_gather_prefetch.py
+new file mode 100644
+index 00000000..f85381a7
+--- /dev/null
++++ b/tests/test_gather_prefetch.py
+@@ -0,0 +1,51 @@
++"""Real collective engine/hub/ports under unequal crossings and TMEM stalls.
++
++GATHER_RTL selects the staged otpu_coll.sv; OTPU_RTL_ROOT selects a library's rtl/.
++Builds and simulator files stay under pytest's temporary directory.
++"""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++
++import pytest
++
++
++HERE = Path(__file__).resolve().parent
++DEFAULT_RTL = HERE.parent / "rtl"
++if not (DEFAULT_RTL / "top/otpu_pkg.sv").is_file():
++    # A staged copy under the FPGA project can run before exporting the patch.
++    repo = next(p for p in HERE.parents if (p / "AGENTS.md").is_file())
++    DEFAULT_RTL = repo / "vcu128_otpu/src/otpu-fesens/rtl"
++RTL_ROOT = Path(os.environ.get("OTPU_RTL_ROOT", DEFAULT_RTL))
++COLLECTIVE = Path(os.environ.get("GATHER_RTL", RTL_ROOT / "top/otpu_coll.sv"))
++HARNESS = HERE / "rtl/tb_gather_prefetch.sv"
++if not HARNESS.is_file():
++    HARNESS = HERE / "tb_gather_prefetch.sv"
++
++
++@pytest.mark.parametrize("slices", [2, 4])
++@pytest.mark.parametrize("depth", [1, 2, 4, 8])
++@pytest.mark.parametrize("crossings", [0, 1])
++def test_gather_prefetch(slices, depth, crossings, tmp_path):
++    assert shutil.which("verilator"), "Verilator is required; skips are not a pass"
++    assert COLLECTIVE.is_file(), COLLECTIVE
++    build = tmp_path / "build"
++    command = [
++        "verilator", "--binary", "--timing", "-j", "2", "-O1",
++        "-CFLAGS", "-O0", "-Wno-fatal", "-Wno-WIDTHEXPAND", "-Wno-WIDTHTRUNC",
++        "--top-module", "tb_gather_prefetch", "-Mdir", str(build),
++        f"-GS={slices}", f"-GP={depth}", f"-GR={depth}", f"-GXR_MODE={crossings}",
++        str(RTL_ROOT / "top/otpu_pkg.sv"), str(COLLECTIVE),
++        str(HARNESS),
++    ]
++    result = subprocess.run(command, capture_output=True, text=True, timeout=180)
++    (tmp_path / "build.log").write_text(result.stdout + result.stderr)
++    assert result.returncode == 0, (result.stdout + result.stderr)[-12000:]
++    for seed in (1, 7919):
++        result = subprocess.run([str(build / "Vtb_gather_prefetch"), f"+seed={seed}"],
++                                capture_output=True, text=True, timeout=30)
++        output = result.stdout + result.stderr
++        (tmp_path / f"seed_{seed}.log").write_text(output)
++        assert result.returncode == 0 and "PASS gather" in output, output
++        print(output.split("\n")[0])
+

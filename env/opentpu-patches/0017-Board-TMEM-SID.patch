@@ -1,0 +1,97 @@
+diff --git a/docs/s4_p2_native.md b/docs/s4_p2_native.md
+index 974d0a54..c95ff08d 100644
+--- a/docs/s4_p2_native.md
++++ b/docs/s4_p2_native.md
+@@ -58,7 +58,23 @@ RID внутри port исправляет проектный HBM adapter до 
+ Short core reset удерживает обе read эпохи до drain всех уже выданных controller
+ команд/ответов, старые ответы отбрасываются. Недопустимо сбрасывать AXI slave,
+ оставляя master с незавершёнными ID без общего reset contract. RMW/host write
+-reset всех фаз пока не закрыт отдельным исчерпывающим gate.
++reset всех фаз не следует считать исчерпывающе закрытым одним read gate.
++
++### Полная board-модель, 03.11.2026
++
++`otpu_board.sim_dump` существует только без `SYNTHESIS`, по умолчанию0.
++Он передаёт импульс dump всем настоящим слайсам: штатная проверка реплик TMEM
++и файлы `tmem_<SID>.hex` теперь доступны и в полной board-модели. При синтезе
++порта нет, dump привязан к0. ISA, регистры управления и тракты исполнения не меняются.
++
++Исправлено назначение debug-счётчиков основного native context: slice port B
++использует tag0 для MXU, tag1 для DMA/IMEM loader. Поэтому `stream_bytes[s][0][0]`
++берётся из `b_bytes[0]`, `dma_read_bytes[s]` — из `b_bytes[1]`. Второй read-only
++context использует свой постоянный tag1 и сохраняет прежнее назначение. Ошибка
++касалась подписи счётчиков, а не маршрутизации ответов или результатов.
++Счётчики накопительные от sys reset; трафик одного RUN требует разности снимков,
++чтобы исключить загрузку IMEM. A — запросы, включая cache hits; native cmd/return —
++64-байтные команды/ответы до контроллера, а не дополнительный AXI-трафик RMW.
+ 
+ ## Проверка и ограничения
+ 
+diff --git a/rtl/shell/otpu_board.sv b/rtl/shell/otpu_board.sv
+index cc326496..2f1721f8 100644
+--- a/rtl/shell/otpu_board.sv
++++ b/rtl/shell/otpu_board.sv
+@@ -84,6 +84,9 @@ module otpu_board #(
+   // ---- I2C pins (otpu_fpga_top_ld's IOBUFs): 1 drives the line low; the levels (any clock)
+   output logic [3:0]   i2c_lo,         // SCL0 SDA0 (LM73 bus), SCL1 SDA1 (PCIe SMBus)
+   input  logic [4:0]   i2c_pin,        // the same four lines, then ALERT0 (LM73, active low)
++`ifndef SYNTHESIS
++  input logic sim_dump = 1'b0,   // TB snapshot: actual TMEM copies of every SID
++`endif
+   // ---- control: AXI4-Lite slave
+   input  logic [11:0]  s_ctl_awaddr,
+   input  logic         s_ctl_awvalid,
+@@ -172,6 +175,11 @@ module otpu_board #(
+ 
+   // ---- control (slice 0's signals; the others' in g_slice)
+   logic run, ld_start, ld_busy, halted, error, wait_to, wr_idle, rd_idle, a_inval;
++`ifndef SYNTHESIS
++  wire dump_i = sim_dump;
++`else
++  wire dump_i = 1'b0;
++`endif
+   logic [31:0] ld_addr, ld_n;
+   logic [S-1:0][31:0] icount;        // each slice's
+   // every slice's, as the control block sees it: [0] slice 0's, [s] g_slice[s]'s
+@@ -335,7 +343,7 @@ module otpu_board #(
+     .coll_wen(sc_wen[0]), .coll_waddr(sc_waddr[0]), .coll_wdata(sc_wdata[0]),
+     .coll_gnt_local(sc_gl[0]), .coll_gnt(sc_gnt[0]),
+     .halted(q_halted[0]), .error(q_error[0]), .wait_to(q_wait_to[0]), .a_inval,
+-    .icount(q_icount[0]), .pf, .dump(1'b0));
++    .icount(q_icount[0]), .pf, .dump(dump_i));
+ 
+   // the collective's reset through a register of its own, next to it: it leaves reset a cycle
+   // after the slice, idle either way (133.33 MHz, 110ec6d: core_rst -> u_coll's state, 0 levels,
+@@ -386,8 +394,9 @@ module otpu_board #(
+     .n_caddr(n_caddr[1:0]), .n_wvalid(n_wvalid[1:0]), .n_wready(n_wready[1:0]),
+     .n_wdata(n_wdata[1:0]), .n_wmask(n_wmask[1:0]), .n_rvalid(n_rvalid[1:0]),
+     .n_rdata(n_rdata[1:0]), .n_wdone(n_wdone[1:0]));
+-  assign stream_bytes[0][0][0]=b_bytes[1];
+-  assign dma_read_bytes[0]=b_bytes[0];
++  // Slice port B tags: 0 = MXU, 1 = DMA/IMEM loader.
++  assign stream_bytes[0][0][0]=b_bytes[0];
++  assign dma_read_bytes[0]=b_bytes[1];
+ 
+   if(MXU_P2) begin:g_p2
+     otpu_native_dram_p2 #(.D(D),.CHASH(CHASH),.RD(256)) u_mem2(
+@@ -442,7 +451,7 @@ module otpu_board #(
+       .coll_wen(sc_wen[s]), .coll_waddr(sc_waddr[s]), .coll_wdata(sc_wdata[s]),
+       .coll_gnt_local(sc_gl[s]), .coll_gnt(sc_gnt[s]),
+       .halted(q_halted[s]), .error(q_error[s]), .wait_to(q_wait_to[s]), .a_inval,
+-      .icount(q_icount[s]), .pf, .dump(1'b0));
++      .icount(q_icount[s]), .pf, .dump(dump_i));
+ 
+     otpu_native_dram #(.D(D), .CHASH(CHASH), .RD(MXU_P2 ? 256 : 128)) u_mem (
+       .clk, .rst(x_srst[s]), .a_flush(x_rst[s] || x_ld_start[s] || a_inval),
+@@ -457,8 +466,8 @@ module otpu_board #(
+       .n_caddr(n_caddr[2*s +: 2]), .n_wvalid(n_wvalid[2*s +: 2]),
+       .n_wready(n_wready[2*s +: 2]), .n_wdata(n_wdata[2*s +: 2]), .n_wmask(n_wmask[2*s +: 2]),
+       .n_rvalid(n_rvalid[2*s +: 2]), .n_rdata(n_rdata[2*s +: 2]), .n_wdone(n_wdone[2*s +: 2]));
+-  assign stream_bytes[s][0][0]=b_bytes[1];
+-  assign dma_read_bytes[s]=b_bytes[0];
++  assign stream_bytes[s][0][0]=b_bytes[0];
++  assign dma_read_bytes[s]=b_bytes[1];
+   if(MXU_P2) begin:g_p2
+     otpu_native_dram_p2 #(.D(D),.CHASH(CHASH),.RD(256)) u_mem2(
+       .clk,.rst(x_srst[s]),.a_flush(x_rst[s] || x_ld_start[s] || a_inval),.write_idle(m_wr_idle),
+

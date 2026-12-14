@@ -21,12 +21,7 @@ proc vcu128_th_cells {pattern} {
     return $c
 }
 
-# Two-flop synchronizers (clk100 -> core_clk): the snapshot toggle and the SYSMON OT outputs
-foreach p {u_plat/u_thermal/tog_s1_reg* u_plat/u_thermal/ot_s1_reg*} {
-    set c [vcu128_th_cells $p]
-    if {[llength $c]} { set_property ASYNC_REG TRUE $c; set_false_path -to $c }
-}
-
+# The XPM synchronizers supply their own scoped CDC constraints.
 # The snapshot (clk100) is captured in core_clk >= 2 cycles after its toggle, and holds for
 # a whole PERIOD (1 ms): bound the bus skew to one clk100 period instead of timing it as a
 # synchronous path between the related clocks.

@@ -1,0 +1,18 @@
+diff --git a/rtl/shell/otpu_mem_ch.sv b/rtl/shell/otpu_mem_ch.sv
+index 5a15d268..03129eba 100644
+--- a/rtl/shell/otpu_mem_ch.sv
++++ b/rtl/shell/otpu_mem_ch.sv
+@@ -1899,11 +1899,8 @@ module otpu_mem_ch_p4 #(
+       gnt[l] = '0;
+       if (req[l][0]) gnt[l][0] = 1'b1;
+       else
+-        for (int d = 1; d <= NR; d++) begin
+-          int r;
+-          r = (int'(last[l]) + d) % NR;
+-          if (req[l][r] && gnt[l] == '0) gnt[l][r] = 1'b1;
+-        end
++        for (int d = 1; d <= NR; d++)
++          if (req[l][(int'(last[l]) + d) % NR] && gnt[l] == '0) gnt[l][(int'(last[l]) + d) % NR] = 1'b1;
+     end
+   end
+   assign go = legacy_want && gnt[tp][0];

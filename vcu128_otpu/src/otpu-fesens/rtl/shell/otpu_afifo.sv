@@ -28,7 +28,9 @@ module otpu_afifo #(
   parameter int W = 32,
   parameter int DEPTH = 16,
   parameter bit OOO = 1'b0,
-  parameter bit RWR = 1'b0
+  parameter bit RWR = 1'b0,
+  parameter bit BRAM = 1'b0, // registered lookahead head; same handshake/credit latency
+  parameter bit XPM_PAYLOAD = 1'b0
 ) (
   input  logic         wclk,
   input  logic         wrst,
@@ -45,10 +47,18 @@ module otpu_afifo #(
   output logic [W-1:0] rdata,
   output logic [$clog2(DEPTH):0] rused
 );
+`ifdef OTPU_XILINX_XPM
+  localparam bit USE_XPM_BANK = XPM_PAYLOAD && BRAM;
+`else
+  localparam bit USE_XPM_BANK = 1'b0;
+`endif
   localparam int AW = $clog2(DEPTH);
   initial if (DEPTH != (1 << AW) || DEPTH < 4) $fatal(1, "otpu_afifo: DEPTH must be a power of two >= 4");
 
-  (* ram_style = "distributed" *) logic [W-1:0] mem [DEPTH];
+  // untyped: Vivado 2024.2 rejects a string-typed parameter in an attribute (Synth 8-281);
+  // the memory stays at module scope so constraints still find */mem_reg*
+  localparam RAM_STYLE = BRAM ? "block" : "distributed";
+  (* ram_style = RAM_STYLE *) logic [W-1:0] mem [DEPTH];
   logic [AW:0] wbin, wgray, rbin, rgray;
   (* ASYNC_REG = "TRUE" *) logic [AW:0] rgray_w1, rgray_w2;   // read pointer, in wclk
   (* ASYNC_REG = "TRUE" *) logic [AW:0] wgray_r1, wgray_r2;   // write pointer, in rclk
@@ -97,7 +107,7 @@ module otpu_afifo #(
       end
     end
   end
-  always_ff @(posedge wclk) if (wput) mem[waddr] <= wdata;
+  always_ff @(posedge wclk) if (!USE_XPM_BANK && wput) mem[waddr] <= wdata;
   if (OOO) begin : g_ooo
     always_ff @(posedge wclk) begin
       if (wrst) wvld <= '0;
@@ -115,8 +125,48 @@ module otpu_afifo #(
   end
 
   // read side
-  assign rvalid = !rrst && (rgray != wgray_r2);
-  assign rdata  = mem[rbin[AW-1:0]];
+  if (!USE_XPM_BANK) assign rvalid = !rrst && (rgray != wgray_r2);
+`ifdef OTPU_XILINX_XPM
+  if (USE_XPM_BANK) begin : g_xpm_bank
+    logic head_valid;
+    wire pop = rvalid && rready;
+    wire [AW:0] next_bin = rbin + (AW+1)'(pop);
+    wire [AW:0] next_gray = (next_bin >> 1) ^ next_bin;
+    // An independent-clock BRAM has undefined data on a read/write collision.
+    // Fetch only committed addresses. Keep the head and its read credit under stall.
+    wire available = next_gray != wgray_r2;
+    wire fetch = !rrst && (!head_valid || pop) && available;
+    always_ff @(posedge rclk) begin
+      if (rrst) head_valid <= 1'b0;
+      else if (!head_valid || pop) head_valid <= available;
+    end
+    assign rvalid = !rrst && head_valid;
+    xpm_memory_sdpram #(
+      .MEMORY_PRIMITIVE("block"), .MEMORY_SIZE(W*DEPTH), .CLOCKING_MODE("independent_clock"),
+      .WRITE_DATA_WIDTH_A(W), .BYTE_WRITE_WIDTH_A(W), .READ_DATA_WIDTH_B(W),
+      .ADDR_WIDTH_A(AW), .ADDR_WIDTH_B(AW), .READ_LATENCY_B(1),
+      .WRITE_MODE_B("read_first"), .USE_MEM_INIT(0)
+    ) u_payload (
+      .clka(wclk), .ena(wput), .wea(1'b1), .addra(waddr), .dina(wdata),
+      .clkb(rclk), .enb(fetch), .addrb(next_bin[AW-1:0]), .doutb(rdata),
+      .regceb(1'b1), .rstb(1'b0), .sleep(1'b0), .injectsbiterra(1'b0), .injectdbiterra(1'b0)
+    );
+  end else
+`endif
+  if (BRAM) begin : g_bram
+    // Speculative head read: at the edge that pops the current word, the RAM
+    // registers the next word. The public pointer still moves only on a pop.
+    // A newly committed word crosses two pointer synchronizers before rvalid;
+    // its data has therefore settled before this registered head is exposed.
+    // No output skid slot is retired early: wused/rused and Gray CDC are exactly
+    // the legacy pointers, including OOO's contiguous commit frontier.
+    logic [W-1:0] head;
+    wire [AW-1:0] ra = rbin[AW-1:0] + AW'(rvalid && rready);
+    always_ff @(posedge rclk) head <= mem[ra];
+    assign rdata = head;
+  end else begin : g_lutram
+    assign rdata = mem[rbin[AW-1:0]];
+  end
   assign rused  = g2b(wgray_r2) - rbin;
   always_ff @(posedge rclk) begin
     if (rrst) begin

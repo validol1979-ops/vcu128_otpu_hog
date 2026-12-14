@@ -1,16 +1,3 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: validol1979-ops <225744605+validol1979-ops@users.noreply.github.com>
-Date: Fri, 23 Oct 2026 11:33:58 +0300
-Subject: [PATCH 06/12] offload: BackendDram writes every slice (host row
- mailboxes at S > 1)
-
-BackendDram wrote slice 0 only, so the row servers (Gemma 4's PLE rows, Qwen's embed_host) fed one
-slice while every slice runs the same program and reads its own DRAM. Without an explicit slice it now
-broadcasts writes to all cfg.S slices (reads stay on slice 0); an explicit s keeps the old behaviour.
-IsaBackend exposes cfg. tests/test_offload_server.py: PLE / Qwen mailbox with fake and ISA backends at
-S = 1 / 2. tests/test_offload*.py: 117 passed, 1 failed (test_pool_file_counts_its_reads_by_the_page_cache,
-fails on the unpatched tree too: page-cache environment). Codex gpt-6.1-sol (medium), reviewed.
-
 diff --git a/opentpu/host/offload.py b/opentpu/host/offload.py
 index a68f2202..fbfffd4f 100644
 --- a/opentpu/host/offload.py
@@ -143,3 +130,4 @@ index bddb45b9..dc17d051 100644
  def test_layout_is_aligned_and_disjoint():
      lay = Layout.build(4096, E, K, (3, 5), SLOT)
      words = [lay.mbox, lay.served, lay.answer, lay.dir] + [a for a, _ in lay.slots]
+

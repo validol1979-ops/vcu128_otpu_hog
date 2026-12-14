@@ -1,1 +1,7 @@
 out/
+out_p4/
+out_p2fast/
+out_lanes/
+out_dbg/
+out_p4_run.log
+out_board_p4/

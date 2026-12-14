@@ -57,6 +57,9 @@ module otpu_board #(
   parameter int TRACE_QD    = 32,      // trace capture queue (cycles with events)
   parameter int PQ_WIN      = 1024,    // cycles per P/Q counter window
   parameter bit HAS_I2C     = 1'b1,    // the I2C pins are wired (CAPS bit2)
+  parameter bit MXU_P2 = 1'b0,    // two native read contexts per channel; external wide fabric required
+  parameter bit MXU_P4 = 1'b0,    // packed FP4: two more read contexts per channel (n34; needs MXU_P2)
+  parameter bit MXU_FIFO_URAM = 1'b0, // opt-in sync FIFO storage, same cycles
   parameter bit CHASH       = 1'b1,    // hashed channel interleave (otpu_native_dram; CAPS bit7)
   parameter bit DSTEP       = 1'b1,    // the DMA's DSTEP datapath (CAPS bit6; 0 leaves it out)
   parameter bit HOSTCAL     = 1'b0,    // the host calibrates the DDR3 controllers (CAPS bit27: LiteDRAM)
@@ -83,6 +86,9 @@ module otpu_board #(
   // ---- I2C pins (otpu_fpga_top_ld's IOBUFs): 1 drives the line low; the levels (any clock)
   output logic [3:0]   i2c_lo,         // SCL0 SDA0 (LM73 bus), SCL1 SDA1 (PCIe SMBus)
   input  logic [4:0]   i2c_pin,        // the same four lines, then ALERT0 (LM73, active low)
+`ifndef SYNTHESIS
+  input logic sim_dump = 1'b0,   // TB snapshot: actual TMEM copies of every SID
+`endif
   // ---- control: AXI4-Lite slave
   input  logic [11:0]  s_ctl_awaddr,
   input  logic         s_ctl_awvalid,
@@ -101,6 +107,20 @@ module otpu_board #(
   output logic [1:0]   s_ctl_rresp,
   output logic         s_ctl_rvalid,
   input  logic         s_ctl_rready,
+  // Stream1 ordered read master for every existing logical channel (no extra HBM capacity).
+  output logic [2*S-1:0] n2_cvalid,
+  input logic [2*S-1:0] n2_cready,
+  output logic [2*S-1:0][24:0] n2_caddr,
+  input logic [2*S-1:0] n2_rvalid,
+  input logic [2*S-1:0][511:0] n2_rdata,
+  // MXU_P4: read contexts 3 and 4 of every channel ([k][channel], as n2)
+  output logic [1:0][2*S-1:0] n34_cvalid,
+  input  logic [1:0][2*S-1:0] n34_cready,
+  output logic [1:0][2*S-1:0][24:0] n34_caddr,
+  input  logic [1:0][2*S-1:0] n34_rvalid,
+  input  logic [1:0][2*S-1:0][511:0] n34_rdata,
+  output logic [S-1:0][1:0][3:0][63:0] stream_bytes, // [slice][stream]: logical B/A, physical cmd/return
+  output logic [S-1:0][63:0] dma_read_bytes,
   // ---- memory channels 0 .. 2S-1: native masters (otpu_native_dram; slice s on 2s, 2s + 1)
   output logic [2*S-1:0]        n_cvalid,
   input  logic [2*S-1:0]        n_cready,
@@ -163,6 +183,11 @@ module otpu_board #(
 
   // ---- control (slice 0's signals; the others' in g_slice)
   logic run, ld_start, ld_busy, halted, error, wait_to, wr_idle, rd_idle, a_inval;
+`ifndef SYNTHESIS
+  wire dump_i = sim_dump;
+`else
+  wire dump_i = 1'b0;
+`endif
   logic [31:0] ld_addr, ld_n;
   logic [S-1:0][31:0] icount;        // each slice's
   // every slice's, as the control block sees it: [0] slice 0's, [s] g_slice[s]'s
@@ -177,7 +202,10 @@ module otpu_board #(
   logic [S-1:0][31:0] x_ld_addr, x_ld_n;
   logic [31:0] x_arg [S][8];
   // the free-running counters' increments: every channel's beats, every slice's instructions
-  localparam int CW = $clog2(S * 2 + 1), IW = $clog2(2 * S + 1);
+  localparam int CW = $clog2(S * (MXU_P4 ? 8 : MXU_P2 ? 4 : 2) + 1), IW = $clog2(2 * S + 1);
+  // B read beats in flight a channel (otpu_native_dram RD): P2 256; P4 128, its channels' credits
+  // (otpu_mem_ch_p4 EXT_RET: 32 a master and lane, 4 lanes) allow no more, and RD is distributed RAM
+  localparam int NRD = MXU_P4 ? 128 : MXU_P2 ? 256 : 128;
   logic [CW-1:0] dram_rd, dram_wr;
   logic [IW-1:0] instr;
   logic [31:0] arg [8];               // the run's arguments (ARG0..7: R8..R15 at the start)
@@ -190,6 +218,15 @@ module otpu_board #(
   logic        m_rv;                   //   q_rd_idle[0]: with its SW and port registers, below);
                                        //   m_rv: a b_rvalid the cycle before
   logic [31:0] sw_addr, sw_wdata;
+  logic a2_req,a2_rdy,a2_rvalid,b2_req,b2_rdy,b2_rvalid,m2_rd_idle;
+  logic [1:0] m34_rd_idle;
+  logic [1:0][1:0] s34_cvalid,s34_cready,s34_rvalid;
+  logic [1:0][1:0][24:0] s34_caddr;
+  logic [1:0][1:0][511:0] s34_rdata;
+  logic [1:0][63:0] b_bytes;
+  logic [31:0] a2_addr,b2_addr;
+  logic [255:0] a2_rdata;
+  logic [D*8-1:0] b2_rdata;
   logic [D/4-1:0] b_wmask;
   logic [D*8-1:0] b_wdata, b_rdata;
 
@@ -220,7 +257,7 @@ module otpu_board #(
     .s_arready(c_arready), .s_rdata(c_rdata), .s_rresp(c_rresp), .s_rvalid(c_rvalid),
     .s_rready(c_rready));
 
-  otpu_ctrl #(.D(D), .MCOLS(MCOLS), .ACT_ROWS(ACT_ROWS), .LANES(LANES), .CORE_KHZ(CORE_KHZ), .BUILD_ID(BUILD_ID),
+  otpu_ctrl #(.CW(CW), .D(D), .MCOLS(MCOLS), .ACT_ROWS(ACT_ROWS), .LANES(LANES), .CORE_KHZ(CORE_KHZ), .BUILD_ID(BUILD_ID),
               .DDR_MTS(DDR_MTS), .TRACE_DEPTH(TRACE_DEPTH), .PQ_WIN(PQ_WIN), .HAS_TEMP(1'b1),
               .HAS_I2C(HAS_I2C), .CHASH(CHASH), .DSTEP(DSTEP), .HOSTCAL(HOSTCAL),
               .COLL_GATHER(COLL_GATHER),
@@ -304,14 +341,16 @@ module otpu_board #(
   otpu_slice #(.SID(0), .S(S), .D(D), .MCOLS(MCOLS), .ACT_BLOCKS(ACT_BLOCKS), .ACT_ROWS(ACT_ROWS),
                .TMEM_WORDS(TMEM_WORDS), .IMEM_WORDS(IMEM_WORDS), .FIFO_DEPTH(FIFO_DEPTH),
                .LANES(LANES), .WIN(WIN), .RPB(RPB), .WPB(WPB), .MXU_IMPL(MXU_IMPL),
-               .MXU_CL(MXU_CL), .MXU_E(MXU_E), .VPU_CL(VPU_CL), .ULANES(ULANES), .PQ_WIN(PQ_WIN),
+               .MXU_CL(MXU_CL), .MXU_E(MXU_E), .MXU_P2(MXU_P2), .MXU_P4(MXU_P4), .CHASH(CHASH), .MXU_FIFO_URAM(MXU_FIFO_URAM), .VPU_CL(VPU_CL), .ULANES(ULANES), .PQ_WIN(PQ_WIN),
                .SEQ_WC(SEQ_WC), .HAS_DSTEP(DSTEP), .TMEM_IMPL(TMEM_IMPL), .TMEM_RQ(TMEM_RQ),
                .TMEM_NSB(TMEM_NSB), .TMEM_SBP(TMEM_SBP), .TMEM_SBH(TMEM_SBH), .TMEM_RPL(TMEM_RPL), .TMEM_TDP(TMEM_TDP),
                .TMEM_GST(TMEM_GST), .TMEM_PMP(TMEM_PMP), .TMEM_PRK(TMEM_PRK), .TMEM_SDM(TMEM_SDM)) u_slice (
     .clk, .clk_f, .sys_rst(x_srst[0]), .rst(x_rst[0]), .rinit(x_arg[0]), .ld_start(x_ld_start[0]),
     .ld_addr(x_ld_addr[0]), .ld_n(x_ld_n[0]),
     .ld_busy(q_ld_busy[0]), .a_rdy, .b_rdy, .sw_rdy, .wr_idle(m_wr_idle),
-    .rd_idle(m_rd_idle),
+    .rd_idle(m_rd_idle && m2_rd_idle && &m34_rd_idle),
+    .a2_req,.a2_addr,.a2_rdy,.a2_rvalid,.a2_rdata,.b2_req,.b2_addr,.b2_rdy,.b2_rvalid,.b2_rdata,
+    .s34_cvalid,.s34_cready,.s34_caddr,.s34_rvalid,.s34_rdata,.s34_rd_idle(m34_rd_idle),
     .a_req, .a_we, .a_addr, .a_wdata, .a_be, .a_rvalid, .a_rdata,
     .sw_req, .sw_addr, .sw_wdata, .sw_be,
     .b_req, .b_tag, .b_we, .b_wmask, .b_wdata, .b_addr, .b_par, .b_rvalid, .b_rtag, .b_rdata,
@@ -320,7 +359,7 @@ module otpu_board #(
     .coll_wen(sc_wen[0]), .coll_waddr(sc_waddr[0]), .coll_wdata(sc_wdata[0]),
     .coll_gnt_local(sc_gl[0]), .coll_gnt(sc_gnt[0]),
     .halted(q_halted[0]), .error(q_error[0]), .wait_to(q_wait_to[0]), .a_inval,
-    .icount(q_icount[0]), .pf, .dump(1'b0));
+    .icount(q_icount[0]), .pf, .dump(dump_i));
 
   // the collective's reset through a register of its own, next to it: it leaves reset a cycle
   // after the slice, idle either way (133.33 MHz, 110ec6d: core_rst -> u_coll's state, 0 levels,
@@ -356,19 +395,55 @@ module otpu_board #(
   // reads only) and port B's input register holds no data (a b_rvalid the cycle before, m_rv). A
   // request or data there is in neither the slice's units nor the adapter (otpu_slice)
   assign q_wr_idle[0] = m_wr_idle && !sw_req && !(b_req && b_we);
-  assign q_rd_idle[0] = m_rd_idle && !a_req && !(b_req && !b_we) && !m_rv;
-  always_ff @(posedge clk) m_rv <= !x_srst[0] && b_rvalid;
-  otpu_native_dram #(.D(D), .CHASH(CHASH)) u_mem (
+  assign q_rd_idle[0] = m_rd_idle && m2_rd_idle && &m34_rd_idle && !a_req && !a2_req &&
+                        !(b_req && !b_we) && !b2_req && !m_rv;
+  always_ff @(posedge clk) m_rv <= !x_srst[0] && (b_rvalid || b2_rvalid);
+  otpu_native_dram #(.D(D), .CHASH(CHASH), .RD(NRD)) u_mem (
     .clk, .rst(x_srst[0]), .a_flush(x_rst[0] || x_ld_start[0] || a_inval),
     .a_rdy_x(a_rdy), .a_req_x(a_req), .a_we_x(a_we), .a_addr_x(a_addr), .a_wdata_x(a_wdata),
         .a_be_x(a_be), .a_rvalid, .a_rdata,
     .sw_rdy, .sw_req, .sw_addr, .sw_wdata, .sw_be,
     .b_rdy, .b_req, .b_tag, .b_we, .b_wmask, .b_wdata, .b_addr, .b_par, .b_rvalid, .b_rtag,
     .b_rdata, .wr_idle(m_wr_idle), .rd_idle(m_rd_idle),
+    .st_b_read_bytes(b_bytes),.st_a_read_bytes(stream_bytes[0][0][1]),
+    .st_native_read_bytes(stream_bytes[0][0][2]),.st_native_return_bytes(stream_bytes[0][0][3]),
     .n_cvalid(n_cvalid[1:0]), .n_cready(n_cready[1:0]), .n_cwe(n_cwe[1:0]),
     .n_caddr(n_caddr[1:0]), .n_wvalid(n_wvalid[1:0]), .n_wready(n_wready[1:0]),
     .n_wdata(n_wdata[1:0]), .n_wmask(n_wmask[1:0]), .n_rvalid(n_rvalid[1:0]),
     .n_rdata(n_rdata[1:0]), .n_wdone(n_wdone[1:0]));
+  // Slice port B tags: 0 = MXU, 1 = DMA/IMEM loader.
+  assign stream_bytes[0][0][0]=b_bytes[0];
+  assign dma_read_bytes[0]=b_bytes[1];
+
+  if(MXU_P2) begin:g_p2
+    otpu_native_dram_p2 #(.D(D),.CHASH(CHASH),.RD(NRD)) u_mem2(
+      .clk,.rst(x_srst[0]),.a_flush(x_rst[0] || x_ld_start[0] || a_inval),.write_idle(m_wr_idle),
+      .a_req(a2_req),.a_addr(a2_addr),.a_rdy(a2_rdy),.a_rvalid(a2_rvalid),.a_rdata(a2_rdata),
+      .b_req(b2_req),.b_addr(b2_addr),.b_rdy(b2_rdy),.b_rvalid(b2_rvalid),.b_rdata(b2_rdata),
+      .rd_idle(m2_rd_idle),.st_b_read_bytes(stream_bytes[0][1][0]),.st_a_read_bytes(stream_bytes[0][1][1]),
+      .st_native_read_bytes(stream_bytes[0][1][2]),.st_native_return_bytes(stream_bytes[0][1][3]),
+      .n_cvalid(n2_cvalid[1:0]),.n_cready(n2_cready[1:0]),.n_caddr(n2_caddr[1:0]),
+      .n_rvalid(n2_rvalid[1:0]),.n_rdata(n2_rdata[1:0]));
+  end else begin:g_no_p2
+    assign a2_rdy=0;assign b2_rdy=0;assign a2_rvalid=0;assign b2_rvalid=0;
+    assign a2_rdata='0;assign b2_rdata='0;assign m2_rd_idle=1;
+    assign n2_cvalid[1:0]='0;assign n2_caddr[1:0]='0;assign stream_bytes[0][1]='0;
+  end
+  if(MXU_P4) begin:g_p4
+    // feeds 3 and 4 straight on the channels' read contexts 3 and 4 (otpu_mxu_stream_feed)
+    for(genvar k=0;k<2;k++) begin:g_k
+      for(genvar c=0;c<2;c++) begin:g_c
+        assign n34_cvalid[k][2*0+c]=s34_cvalid[k][c];assign n34_caddr[k][2*0+c]=s34_caddr[k][c];
+        assign s34_cready[k][c]=n34_cready[k][2*0+c];
+        assign s34_rvalid[k][c]=n34_rvalid[k][2*0+c];assign s34_rdata[k][c]=n34_rdata[k][2*0+c];
+      end
+    end
+  end else begin:g_no_p4
+    assign s34_cready='0;assign s34_rvalid='0;assign s34_rdata='0;
+    for(genvar k=0;k<2;k++) begin:g_k
+      assign n34_cvalid[k][1:0]='0;assign n34_caddr[k][1:0]='0;
+    end
+  end
 
   // ---- slices 1 .. S-1, each on its two channels
   for (genvar s = 1; s < S; s++) begin : g_slice
@@ -377,6 +452,15 @@ module otpu_board #(
     logic [31:0]    a_addr, a_wdata, b_addr, sw_addr, sw_wdata;
     logic [255:0]   a_rdata;
     logic [3:0]     a_be, sw_be;
+    logic a2_req,a2_rdy,a2_rvalid,b2_req,b2_rdy,b2_rvalid,m2_rd_idle;
+    logic [1:0] m34_rd_idle;
+    logic [1:0][1:0] s34_cvalid,s34_cready,s34_rvalid;
+    logic [1:0][1:0][24:0] s34_caddr;
+    logic [1:0][1:0][511:0] s34_rdata;
+  logic [1:0][63:0] b_bytes;
+    logic [31:0] a2_addr,b2_addr;
+    logic [255:0] a2_rdata;
+    logic [D*8-1:0] b2_rdata;
     logic [D/4-1:0] b_wmask;
     logic [D*8-1:0] b_wdata, b_rdata;
     perf_t          pf;
@@ -385,7 +469,7 @@ module otpu_board #(
     otpu_slice #(.SID(s), .S(S), .D(D), .MCOLS(MCOLS), .ACT_BLOCKS(ACT_BLOCKS),
                  .ACT_ROWS(ACT_ROWS), .TMEM_WORDS(TMEM_WORDS), .IMEM_WORDS(IMEM_WORDS),
                  .FIFO_DEPTH(FIFO_DEPTH), .LANES(LANES), .WIN(WIN), .RPB(RPB), .WPB(WPB),
-                 .MXU_IMPL(MXU_IMPL), .MXU_CL(MXU_CL), .MXU_E(MXU_E), .VPU_CL(VPU_CL),
+                 .MXU_IMPL(MXU_IMPL), .MXU_CL(MXU_CL), .MXU_E(MXU_E), .MXU_P2(MXU_P2), .MXU_P4(MXU_P4), .CHASH(CHASH), .MXU_FIFO_URAM(MXU_FIFO_URAM), .VPU_CL(VPU_CL),
                  .ULANES(ULANES), .PQ_WIN(PQ_WIN), .SEQ_WC(SEQ_WC), .HAS_DSTEP(DSTEP),
                  .TMEM_IMPL(TMEM_IMPL), .TMEM_RQ(TMEM_RQ),
                  .TMEM_NSB(TMEM_NSB), .TMEM_SBP(TMEM_SBP), .TMEM_SBH(TMEM_SBH), .TMEM_RPL(TMEM_RPL), .TMEM_TDP(TMEM_TDP),
@@ -393,7 +477,9 @@ module otpu_board #(
       .clk, .clk_f, .sys_rst(x_srst[s]), .rst(x_rst[s]), .rinit(x_arg[s]), .ld_start(x_ld_start[s]),
       .ld_addr(x_ld_addr[s]), .ld_n(x_ld_n[s]),
       .ld_busy(q_ld_busy[s]), .a_rdy, .b_rdy, .sw_rdy, .wr_idle(m_wr_idle),
-      .rd_idle(m_rd_idle),
+      .rd_idle(m_rd_idle && m2_rd_idle && &m34_rd_idle),
+      .a2_req,.a2_addr,.a2_rdy,.a2_rvalid,.a2_rdata,.b2_req,.b2_addr,.b2_rdy,.b2_rvalid,.b2_rdata,
+      .s34_cvalid,.s34_cready,.s34_caddr,.s34_rvalid,.s34_rdata,.s34_rd_idle(m34_rd_idle),
       .a_req, .a_we, .a_addr, .a_wdata, .a_be, .a_rvalid, .a_rdata,
       .sw_req, .sw_addr, .sw_wdata, .sw_be,
       .b_req, .b_tag, .b_we, .b_wmask, .b_wdata, .b_addr, .b_par, .b_rvalid, .b_rtag, .b_rdata,
@@ -402,22 +488,57 @@ module otpu_board #(
       .coll_wen(sc_wen[s]), .coll_waddr(sc_waddr[s]), .coll_wdata(sc_wdata[s]),
       .coll_gnt_local(sc_gl[s]), .coll_gnt(sc_gnt[s]),
       .halted(q_halted[s]), .error(q_error[s]), .wait_to(q_wait_to[s]), .a_inval,
-      .icount(q_icount[s]), .pf, .dump(1'b0));
+      .icount(q_icount[s]), .pf, .dump(dump_i));
 
-    otpu_native_dram #(.D(D), .CHASH(CHASH)) u_mem (
+    otpu_native_dram #(.D(D), .CHASH(CHASH), .RD(NRD)) u_mem (
       .clk, .rst(x_srst[s]), .a_flush(x_rst[s] || x_ld_start[s] || a_inval),
       .a_rdy_x(a_rdy), .a_req_x(a_req), .a_we_x(a_we), .a_addr_x(a_addr), .a_wdata_x(a_wdata),
           .a_be_x(a_be), .a_rvalid, .a_rdata,
       .sw_rdy, .sw_req, .sw_addr, .sw_wdata, .sw_be,
       .b_rdy, .b_req, .b_tag, .b_we, .b_wmask, .b_wdata, .b_addr, .b_par, .b_rvalid, .b_rtag,
       .b_rdata, .wr_idle(m_wr_idle), .rd_idle(m_rd_idle),
+    .st_b_read_bytes(b_bytes),.st_a_read_bytes(stream_bytes[s][0][1]),
+    .st_native_read_bytes(stream_bytes[s][0][2]),.st_native_return_bytes(stream_bytes[s][0][3]),
       .n_cvalid(n_cvalid[2*s +: 2]), .n_cready(n_cready[2*s +: 2]), .n_cwe(n_cwe[2*s +: 2]),
       .n_caddr(n_caddr[2*s +: 2]), .n_wvalid(n_wvalid[2*s +: 2]),
       .n_wready(n_wready[2*s +: 2]), .n_wdata(n_wdata[2*s +: 2]), .n_wmask(n_wmask[2*s +: 2]),
       .n_rvalid(n_rvalid[2*s +: 2]), .n_rdata(n_rdata[2*s +: 2]), .n_wdone(n_wdone[2*s +: 2]));
+  assign stream_bytes[s][0][0]=b_bytes[0];
+  assign dma_read_bytes[s]=b_bytes[1];
+  if(MXU_P2) begin:g_p2
+    otpu_native_dram_p2 #(.D(D),.CHASH(CHASH),.RD(NRD)) u_mem2(
+      .clk,.rst(x_srst[s]),.a_flush(x_rst[s] || x_ld_start[s] || a_inval),.write_idle(m_wr_idle),
+      .a_req(a2_req),.a_addr(a2_addr),.a_rdy(a2_rdy),.a_rvalid(a2_rvalid),.a_rdata(a2_rdata),
+      .b_req(b2_req),.b_addr(b2_addr),.b_rdy(b2_rdy),.b_rvalid(b2_rvalid),.b_rdata(b2_rdata),
+      .rd_idle(m2_rd_idle),.st_b_read_bytes(stream_bytes[s][1][0]),.st_a_read_bytes(stream_bytes[s][1][1]),
+      .st_native_read_bytes(stream_bytes[s][1][2]),.st_native_return_bytes(stream_bytes[s][1][3]),
+      .n_cvalid(n2_cvalid[2*s +: 2]),.n_cready(n2_cready[2*s +: 2]),.n_caddr(n2_caddr[2*s +: 2]),
+      .n_rvalid(n2_rvalid[2*s +: 2]),.n_rdata(n2_rdata[2*s +: 2]));
+  end else begin:g_no_p2
+    assign a2_rdy=0;assign b2_rdy=0;assign a2_rvalid=0;assign b2_rvalid=0;
+    assign a2_rdata='0;assign b2_rdata='0;assign m2_rd_idle=1;
+    assign n2_cvalid[2*s +: 2]='0;assign n2_caddr[2*s +: 2]='0;assign stream_bytes[s][1]='0;
+  end
+  if(MXU_P4) begin:g_p4
+    // feeds 3 and 4 straight on the channels' read contexts 3 and 4 (otpu_mxu_stream_feed)
+    for(genvar k=0;k<2;k++) begin:g_k
+      for(genvar c=0;c<2;c++) begin:g_c
+        assign n34_cvalid[k][2*s+c]=s34_cvalid[k][c];assign n34_caddr[k][2*s+c]=s34_caddr[k][c];
+        assign s34_cready[k][c]=n34_cready[k][2*s+c];
+        assign s34_rvalid[k][c]=n34_rvalid[k][2*s+c];assign s34_rdata[k][c]=n34_rdata[k][2*s+c];
+      end
+    end
+  end else begin:g_no_p4
+    assign s34_cready='0;assign s34_rvalid='0;assign s34_rdata='0;
+    for(genvar k=0;k<2;k++) begin:g_k
+      assign n34_cvalid[k][2*s +: 2]='0;assign n34_caddr[k][2*s +: 2]='0;
+    end
+  end
+
     assign q_wr_idle[s] = m_wr_idle && !sw_req && !(b_req && b_we);     // as slice 0's
-    assign q_rd_idle[s] = m_rd_idle && !a_req && !(b_req && !b_we) && !m_rv;
-    always_ff @(posedge clk) m_rv <= !x_srst[s] && b_rvalid;
+    assign q_rd_idle[s] = m_rd_idle && m2_rd_idle && &m34_rd_idle && !a_req && !a2_req &&
+                          !(b_req && !b_we) && !b2_req && !m_rv;
+    always_ff @(posedge clk) m_rv <= !x_srst[s] && (b_rvalid || b2_rvalid);
   end
 
   if (S == 1) begin : g_x1
@@ -442,7 +563,8 @@ module otpu_board #(
       dram_wr = '0;
       instr = '0;
       for (int c = 0; c < 2 * S; c++) begin
-        dram_rd += CW'(n_rvalid[c]);
+        dram_rd += CW'(n_rvalid[c]) + CW'(MXU_P2 && n2_rvalid[c]) +
+                   CW'(MXU_P4 && n34_rvalid[0][c]) + CW'(MXU_P4 && n34_rvalid[1][c]);
         dram_wr += CW'(n_wvalid[c] && n_wready[c]);
       end
       for (int k = 0; k < S; k++) instr += IW'(sl_ret[k]);
@@ -471,14 +593,15 @@ module otpu_board #(
     localparam int DW = 3 + L + 32 * L + L + 64 * L + 3 + 64 + 256;
     // up, per slice: levels / pulses (request, read data, pop; cleared by reset), the data, the
     // command, the status, the channels' beats this cycle
-    localparam int UW = 3 + 32 * L + CB + 6 + 2 + 32 + 4;
+    localparam int RBW = MXU_P4 ? 4 : MXU_P2 ? 3 : 2;
+    localparam int UW = 3 + 32 * L + CB + 6 + 2 + 32 + 2 * RBW;
     logic                   h_ack, h_wv;
     logic [S-1:0]           h_rv, h_req, h_dv, h_pop;
     logic [L-1:0]           h_rm, h_wm;
     logic [L-1:0][31:0]     h_ra, h_wa, h_wd;
     logic [S-1:0][L-1:0][31:0] h_dd;
     cmd_t                   h_cmd [S];
-    logic [S-1:0][1:0]      sl_drd, sl_dwr;
+    logic [S-1:0][RBW-1:0]  sl_drd, sl_dwr;
 
     otpu_coll_hub #(.S(S), .LANES(L)) u_chub (
       .clk, .rst(coll_rst),
@@ -498,7 +621,7 @@ module otpu_board #(
       logic [L-1:0]       p_rm, p_wm;
       logic [L-1:0][31:0] p_ra, p_wa, p_wd;
       logic          p_rv, p_wv, rx_crst;
-      logic [1:0]    drd, dwr;
+      logic [RBW-1:0] drd, dwr;
       for (genvar k = 0; k < 8; k++) begin : g_arg
         assign arg_d[32*k +: 32] = arg[k];
         assign x_arg[s][k] = arg_q[32*k +: 32];
@@ -523,8 +646,9 @@ module otpu_board #(
         drd = '0;
         dwr = '0;
         for (int c = 2 * s; c < 2 * s + 2; c++) begin
-          drd += 2'(n_rvalid[c]);
-          dwr += 2'(n_wvalid[c] && n_wready[c]);
+          drd += RBW'(n_rvalid[c]) + RBW'(MXU_P2 && n2_rvalid[c]) +
+                 RBW'(MXU_P4 && n34_rvalid[0][c]) + RBW'(MXU_P4 && n34_rvalid[1][c]);
+          dwr += RBW'(n_wvalid[c] && n_wready[c]);
         end
       end
       assign up_d = {drd, dwr, q_icount[s], q_ret[s], q_ld_busy[s], q_halted[s], q_error[s],

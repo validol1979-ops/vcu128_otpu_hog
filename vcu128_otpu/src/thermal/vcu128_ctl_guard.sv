@@ -3,7 +3,7 @@
 // "Stopping a run (RUN 1 -> 0) stops the slice at once; what it gave the memory still goes").
 //
 // The request is kept until the slave port is idle: nothing of the interconnect's valid and
-// nothing accepted without its response (vcu128_axil_xbar keeps one transaction at a time);
+// no accepted read or write awaiting its response (the host link permits one per direction);
 // then the guard's own write (AW and W together, response swallowed) goes, the interconnect
 // held off (its ready low) meanwhile. Only the interconnect's handshakes are delayed.
 

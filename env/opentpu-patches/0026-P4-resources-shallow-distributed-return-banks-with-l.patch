@@ -1,0 +1,276 @@
+diff --git a/rtl/mxu/otpu_mxu.sv b/rtl/mxu/otpu_mxu.sv
+index 762e51ad..d30dd7ab 100644
+--- a/rtl/mxu/otpu_mxu.sv
++++ b/rtl/mxu/otpu_mxu.sv
+@@ -180,18 +180,22 @@ module otpu_mxu
+     assign a2_req = 0; assign b2_req = 0; assign a2_addr = 0; assign b2_addr = 0;
+     assign p2_ready = 1; assign p2_w0 = '0; assign p2_sr0 = '0; assign p2_sr1 = '0;
+   end
++  // P4's feeds 3 / 4: block RAM (URAM is width-bound: 1024 bits are 15 URAMs at any depth, and
++  // two more feeds a slice overflow an SLR's URAM), P4D chunks deep: a row (at most 255 chunks)
++  // and its prefetch fit
++  localparam int P4D = (DEPTH < 512) ? DEPTH : 512;
+   logic f3_ready, f4_ready;
+   logic [D*8-1:0] f3_w0, f4_w0;
+   logic [95:0] f3_sr0, f4_sr0;
+   logic [63:0] f3_sr1, f4_sr1;
+   if (P4) begin : g_p4_feed
+-    otpu_mxu_p2_feed #(.D(D), .DEPTH(DEPTH), .FIFO_URAM(FIFO_URAM)) feed3 (
++    otpu_mxu_p2_feed #(.D(D), .DEPTH(P4D), .FIFO_URAM(1'b0)) feed3 (
+       .clk, .rst, .start(start && use_p4), .cmd, .ovr(1'b1), .o_lo(16'(2 * p4_q)), .o_nr(p4_n2),
+       .pop(pop && p4_mode && p4_pr2), .ready(f3_ready), .w0(f3_w0), .sr0(f3_sr0), .sr1(f3_sr1),
+       .a_req(a34_req[0]), .a_addr(a34_addr[0]), .a_gnt(a34_gnt[0]), .a_rvalid(a34_rvalid[0]),
+       .a_rdata(a34_rdata[0]), .b_req(b34_req[0]), .b_addr(b34_addr[0]), .b_gnt(b34_gnt[0]),
+       .b_rvalid(b34_rvalid[0]), .b_rdata(b34_rdata[0]));
+-    otpu_mxu_p2_feed #(.D(D), .DEPTH(DEPTH), .FIFO_URAM(FIFO_URAM)) feed4 (
++    otpu_mxu_p2_feed #(.D(D), .DEPTH(P4D), .FIFO_URAM(1'b0)) feed4 (
+       .clk, .rst, .start(start && use_p4), .cmd, .ovr(1'b1), .o_lo(16'(3 * p4_q)), .o_nr(p4_n3),
+       .pop(pop && p4_mode && p4_pr3), .ready(f4_ready), .w0(f4_w0), .sr0(f4_sr0), .sr1(f4_sr1),
+       .a_req(a34_req[1]), .a_addr(a34_addr[1]), .a_gnt(a34_gnt[1]), .a_rvalid(a34_rvalid[1]),
+diff --git a/rtl/shell/otpu_mem_ch.sv b/rtl/shell/otpu_mem_ch.sv
+index 564f5439..9ffae6a8 100644
+--- a/rtl/shell/otpu_mem_ch.sv
++++ b/rtl/shell/otpu_mem_ch.sv
+@@ -961,11 +961,11 @@ module otpu_mem_ch_p2 #(
+   otpu_mem_return #(.DEPTH(ARD),.BRAM(PAYLOAD_BRAM)) u_ar (
+     .wclk(uclk),.wrst(a_hold),.issue(a_rgo),.port_(tp),.ready(ar_wr),.used(ar_used),
+     .valid(ret_a),.data(c_rdata_data),.rclk(clk),.rrst(a_hs2),.rready(ar_rr),
+-    .rvalid(ar_rv),.rdata(ar_rd));
++    .rvalid(ar_rv),.rdata(ar_rd),.bpop());
+   otpu_mem_return #(.DEPTH(ARD),.BRAM(PAYLOAD_BRAM)) u_a2r (
+     .wclk(uclk),.wrst(a_hold),.issue(a2_go),.port_(tp2),.ready(a2_rok),.used(a2_used),
+     .valid(ret_a2),.data(c_rdata_data),.rclk(clk),.rrst(a_hs2),.rready(1'b1),
+-    .rvalid(a2_rvalid),.rdata(a2_rdata));
++    .rvalid(a2_rvalid),.rdata(a2_rdata),.bpop());
+   logic a2_rvalid;
+   logic [511:0] a2_rdata;
+   always_ff @(posedge clk) begin
+@@ -982,7 +982,7 @@ module otpu_mem_ch_p2 #(
+   otpu_mem_return #(.DEPTH(XRD),.BRAM(PAYLOAD_BRAM)) u_xr (
+     .wclk(uclk),.wrst(x_hold),.issue(x_rgo),.port_(tp),.ready(xr_wr),.used(xr_used),
+     .valid(ret_x),.data(c_rdata_data),.rclk(xclk),.rrst(x_hs2),.rready(xr_rr),
+-    .rvalid(xr_rv),.rdata(xr_rd));
++    .rvalid(xr_rv),.rdata(xr_rd),.bpop());
+ 
+   // write beats taken by the controller, per master: the ports' counts (gray counters from uclk,
+   // g_port) as synchronized and decoded in the master's clock, summed
+@@ -1542,7 +1542,7 @@ module otpu_mem_ch_p4 #(
+   output logic                     e_hold,     // the accelerator side's hold (uclk)
+   output logic                     e_hs,       // ... as seen in clk (the returns' read reset)
+   output logic                     e_crst,     // the accelerator side's reset (clk)
+-  input  logic [NRC:0][15:0]       ep_g        // pops of master m's return, gray (clk)
++  input  logic [NRC:0][NL-1:0][6:0] ep_g      // pops of master m's lane-l bank, gray (clk)
+ );
+   localparam int QW = 26;                  // command: {write, beat[24:0]}
+   localparam int DW = 577;                 // write data: {partial, byte enables[63:0], data[511:0]}
+@@ -1657,7 +1657,7 @@ module otpu_mem_ch_p4 #(
+     otpu_mem_return #(.DEPTH(ARD),.BRAM(PAYLOAD_BRAM),.NB(NL)) u_ar (
+       .wclk(uclk),.wrst(a_hold),.issue(a_rgo),.port_(tp),.ready(ar_wr),.used(ar_used),
+       .valid(ret_a),.data(c_rdata_data),.rclk(clk),.rrst(a_hs2),.rready(ar_rr),
+-      .rvalid(ar_rv),.rdata(ar_rd));
++      .rvalid(ar_rv),.rdata(ar_rd),.bpop());
+   end else begin : g_ar_ext
+     assign ar_wr = 1'b1; assign ar_used = '0; assign ar_rv = 1'b0; assign ar_rd = '0;
+   end
+@@ -1667,10 +1667,12 @@ module otpu_mem_ch_p4 #(
+   otpu_afifo #(.W(DW), .DEPTH(XQD), .RWR(1'b1), .BRAM(PAYLOAD_BRAM)) u_xd (.wclk(xclk), .wrst(x_hs2), .wvalid(xd_wv),
+     .wready(xd_wr), .wdata(xd_wd), .wslot('0), .wcommit(), .wused(unused_xd), .rclk(uclk),
+     .rrst(x_hold), .rvalid(xd_rv), .rready(xd_rr), .rdata(xd_rd), .rused());
+-  otpu_mem_return #(.DEPTH(XRD),.BRAM(PAYLOAD_BRAM),.NB(NL)) u_xr (
++  // XDMA's return: XRD (16) deep, NL banks 512 bits wide: distributed RAM (block RAM would take
++  // eight RAMB36 a bank for its width alone)
++  otpu_mem_return #(.DEPTH(XRD),.BRAM(1'b0),.NB(NL)) u_xr (
+     .wclk(uclk),.wrst(x_hold),.issue(x_rgo),.port_(tp),.ready(xr_wr),.used(xr_used),
+     .valid(ret_x),.data(c_rdata_data),.rclk(xclk),.rrst(x_hs2),.rready(xr_rr),
+-    .rvalid(xr_rv),.rdata(xr_rd));
++    .rvalid(xr_rv),.rdata(xr_rd),.bpop());
+ 
+   // the read-only contexts: command FIFO clk -> uclk; in uclk each command is dispatched to a
+   // small queue of its lane, and its lane enters the return's order FIFO then (the reservation),
+@@ -1691,7 +1693,8 @@ module otpu_mem_ch_p4 #(
+       .rvalid(c_rv[i]),.rready(c_disp[i]),.rdata(c_addr[i]),.rused());
+     assign n2_cready[i] = !a_crst && a2_wr;
+     assign c_lane[i] = lane_of(c_addr[i]);
+-    assign c_disp[i] = !a_hold && c_rv[i] && c_rok[i] && lq_wr[i][c_lane[i]];
++    assign c_disp[i] = !a_hold && c_rv[i] && c_rok[i] && lq_wr[i][c_lane[i]] &&
++                       (!EXT_RET || lane_ok[1 + i][c_lane[i]]);
+     for (genvar l = 0; l < NL; l++) begin : g_lq
+       otpu_sfifo #(.W(25), .DEPTH(LQ)) u_lq (.clk(uclk), .rst(a_hold),
+         .wvalid(c_disp[i] && c_lane[i] == LW'(l)), .wready(lq_wr[i][l]), .wdata(c_addr[i]),
+@@ -1701,9 +1704,9 @@ module otpu_mem_ch_p4 #(
+       otpu_mem_return #(.DEPTH(ARD),.BRAM(PAYLOAD_BRAM),.NB(NL)) u_a2r (
+         .wclk(uclk),.wrst(a_hold),.issue(c_disp[i]),.port_(c_lane[i]),.ready(c_rok[i]),.used(),
+         .valid(ret_c[i]),.data(c_rdata_data),.rclk(clk),.rrst(a_hs2),.rready(1'b1),
+-        .rvalid(rv_c),.rdata(rd_c));
++        .rvalid(rv_c),.rdata(rd_c),.bpop());
+     end else begin : g_a2r_ext
+-      assign c_rok[i] = ext_ok[1 + i];
++      assign c_rok[i] = 1'b1;                // EXT_RET: lane_ok at the dispatch
+       assign rv_c = 1'b0; assign rd_c = '0;
+     end
+     always_ff @(posedge clk) begin
+@@ -1712,25 +1715,40 @@ module otpu_mem_ch_p4 #(
+     end
+   end
+ 
+-  // EXT_RET: credits from this side's issues minus the remote returns' pops (gray, synchronized
+-  // here: late, so never more credit than room); a master's count restarts with the hold. A stale
+-  // pop count (ahead of the issues across a hold) reads negative: no credit until it restarts.
++  // EXT_RET: credits per master and lane (the remote return's bank of master m for lane l, ERD
++  // deep): this side's issues on the lane minus the bank's pops (gray, synchronized here: late, so
++  // never more credit than room). A count restarts with the hold; a stale pop count (ahead of the
++  // issues across a hold) reads negative: no credit until it restarts.
++  localparam int ERD = 32;
++  logic [NRC:0][NL-1:0] lane_ok;
+   logic [NRC:0] ext_ok;
+   if (EXT_RET) begin : g_ext
+-    logic [NRC:0][15:0] icnt, pcnt, used;
+-    (* ASYNC_REG = "TRUE" *) logic [NRC:0][15:0] ep_s1, ep_s2;
++    logic [NRC:0][NL-1:0][6:0] icnt, pcnt, used;
++    (* ASYNC_REG = "TRUE" *) logic [NRC:0][NL-1:0][6:0] ep_s1, ep_s2;
+     logic [NRC:0] iv;
++    logic [NRC:0][LW-1:0] il;
++    function automatic logic [6:0] g2b7(input logic [6:0] g);
++      logic [6:0] b;
++      b[6] = g[6];
++      for (int i = 5; i >= 0; i--) b[i] = b[i + 1] ^ g[i];
++      return b;
++    endfunction
+     assign iv = {c_disp, a_rgo};
++    assign il = {c_lane, tp};
+     always_ff @(posedge uclk) begin
+       ep_s1 <= ep_g; ep_s2 <= ep_s1;
+-      for (int m = 0; m <= NRC; m++) begin
+-        pcnt[m] <= g2b(ep_s2[m]);
+-        if (a_hold) icnt[m] <= '0; else icnt[m] <= icnt[m] + 16'(iv[m]);
+-        ext_ok[m] <= !used[m][15] && used[m] <= 16'(ARD - 3);
+-      end
++      for (int m = 0; m <= NRC; m++)
++        for (int l = 0; l < NL; l++) begin
++          pcnt[m][l] <= g2b7(ep_s2[m][l]);
++          if (a_hold) icnt[m][l] <= '0;
++          else icnt[m][l] <= icnt[m][l] + 7'(iv[m] && il[m] == LW'(l));
++          lane_ok[m][l] <= !used[m][l][6] && used[m][l] <= 7'(ERD - 3);
++        end
+     end
+     for (genvar m = 0; m <= NRC; m++) begin : g_u
+-      assign used[m] = icnt[m] - pcnt[m];
++      for (genvar l = 0; l < NL; l++) begin : g_l
++        assign used[m][l] = icnt[m][l] - pcnt[m][l];
++      end
+     end
+     for (genvar l = 0; l < NL; l++) begin : g_er
+       logic any_c;
+@@ -1742,9 +1760,11 @@ module otpu_mem_ch_p4 #(
+       assign er_k[l] = tg_rd[l][TW-2 -: KDW];
+     end
+     assign ei_v = iv;
+-    assign ei_lane = {c_lane, tp};
++    assign ei_lane = il;
++    assign ext_ok = '1;
+   end else begin : g_no_ext
+-    assign ext_ok = '0; assign er_v = '0; assign er_k = '0; assign ei_v = '0; assign ei_lane = '0;
++    assign lane_ok = '1; assign ext_ok = '0;
++    assign er_v = '0; assign er_k = '0; assign ei_v = '0; assign ei_lane = '0;
+   end
+   assign e_hold = a_hold;
+   assign e_hs   = a_hs2;
+@@ -1943,7 +1963,8 @@ module otpu_mem_ch_p4 #(
+   assign rmw    = part;
+   assign a_lane = lane_of(aq_rd[24:0]);
+   assign x_lane = lane_of(xq_rd[24:0]);
+-  assign a_room = oq_wr[a_lane] && (!aq_rd[QW-1] || of_wr[a_lane]) && tg_wr[a_lane];
++  assign a_room = oq_wr[a_lane] && (!aq_rd[QW-1] || of_wr[a_lane]) && tg_wr[a_lane] &&
++                  (!EXT_RET || aq_rd[QW-1] || lane_ok[0][a_lane]);   // EXT_RET: a read's bank
+   assign x_room = oq_wr[x_lane] && (!xq_rd[QW-1] || of_wr[x_lane]) && tg_wr[x_lane];
+   assign legacy_want = !rm_busy && (pick_x ? x_ok && x_room : a_ok && a_room);
+ 
+@@ -2170,6 +2191,7 @@ endmodule
+ // One master's ordered return: NB independent physical-port (lane) payload banks and
+ // one narrow FIFO of issue-order bank IDs. A reservation lasts until read pop.
+ module otpu_mem_return #(parameter int DEPTH=256, parameter bit BRAM=1, parameter int NB=2,
++                         parameter int BDEPTH=DEPTH,   // a bank's depth (default: the order's)
+                          localparam int BW = (NB > 1) ? $clog2(NB) : 1) (
+   input logic wclk,wrst,issue,
+   input logic [BW-1:0] port_,
+@@ -2179,7 +2201,8 @@ module otpu_mem_return #(parameter int DEPTH=256, parameter bit BRAM=1, paramete
+   input logic [NB-1:0][511:0] data,
+   input logic rclk,rrst,rready,
+   output logic rvalid,
+-  output logic [511:0] rdata
++  output logic [511:0] rdata,
++  output logic [NB-1:0] bpop          // (rclk) bank p's head left this cycle
+ );
+   logic route_v,pop;
+   logic [BW-1:0] route_d;
+@@ -2189,7 +2212,7 @@ module otpu_mem_return #(parameter int DEPTH=256, parameter bit BRAM=1, paramete
+     .wclk,.wrst,.wvalid(issue),.wready(ready),.wdata(port_),.wslot('0),.wcommit(),.wused(used),
+     .rclk,.rrst,.rvalid(route_v),.rready(pop),.rdata(route_d),.rused());
+   for(genvar p=0;p<NB;p++) begin:g_bank
+-    otpu_afifo #(.W(512),.DEPTH(DEPTH),.BRAM(BRAM)) u_data(
++    otpu_afifo #(.W(512),.DEPTH(BDEPTH),.BRAM(BRAM)) u_data(
+       .wclk,.wrst,.wvalid(valid[p]),.wready(bank_ready[p]),.wdata(data[p]),.wslot('0),.wcommit(),.wused(),
+       .rclk,.rrst,.rvalid(bank_v[p]),.rready(bank_pop[p]),.rdata(bank_d[p]),.rused());
+     assign bank_pop[p]=pop && route_d==BW'(p);
+@@ -2200,6 +2223,7 @@ module otpu_mem_return #(parameter int DEPTH=256, parameter bit BRAM=1, paramete
+   assign rvalid=route_v && bank_v[route_d];
+   assign rdata=bank_d[route_d];
+   assign pop=rvalid && rready;
++  assign bpop=bank_pop;
+ `ifndef SYNTHESIS
+   always @(posedge wclk) if(!wrst && issue && !ready) $fatal(1,"P2 read credits exhausted");
+ `endif
+@@ -2208,12 +2232,14 @@ endmodule
+ // otpu_mem_ch_p4 EXT_RET's ordered returns, placed beside the slice (across the SLRs from the
+ // channel): one otpu_mem_return a master (0 the accelerator, 1 + i context i), written in uclk from
+ // the lanes' tagged returns and the masters' issues (both carried over by the platform's SLR
+-// crossing, issues ahead of their data by the memory's latency), read in clk; the pops counted
+-// (gray) back to the channel's credits. hold / hs / crst: the channel's e_hold / e_hs / e_crst
+-// carried over (the same reset protocol as otpu_mem_ch_p4's own returns).
++// crossing, issues ahead of their data by the memory's latency), read in clk. A master's bank for
++// lane l is ERD (32) beats of distributed RAM -- a beat's 512 bits would take eight RAMB36 a bank
++// for the width alone -- and its order FIFO NL * ERD; the channel issues on lane l only while the
++// bank has room: the banks' pops are counted (gray, per master and lane) back to its credits.
++// hold / hs / crst: the channel's e_hold / e_hs / e_crst carried over.
+ module otpu_mem_ret4 #(
+   parameter int NRC = 3, parameter int NL = 4, parameter int ARD = 256, parameter bit BRAM = 1'b1,
+-  localparam int KW = $clog2(NRC + 2), localparam int LW = $clog2(NL)
++  localparam int KW = $clog2(NRC + 2), localparam int LW = $clog2(NL), localparam int ERD = 32
+ ) (
+   input  logic                    uclk,
+   input  logic                    hold,
+@@ -2229,24 +2255,25 @@ module otpu_mem_ret4 #(
+   output logic [511:0]            n_rdata,
+   output logic [NRC-1:0]          n2_rvalid,
+   output logic [NRC-1:0][511:0]   n2_rdata,
+-  output logic [NRC:0][15:0]      pop_g
++  output logic [NRC:0][NL-1:0][6:0] pop_g
+ );
+   for (genvar m = 0; m <= NRC; m++) begin : g_m
+     localparam logic [KW-1:0] K = (m == 0) ? KW'(0) : KW'(m + 1);
+-    logic [NL-1:0] vm;
++    logic [NL-1:0] vm, bp;
+     logic          v, ready;
+     logic [511:0]  d;
+-    logic [15:0]   cnt;
++    logic [NL-1:0][6:0] cnt;
+     for (genvar l = 0; l < NL; l++) begin : g_l
+       assign vm[l] = rv[l] && rk[l] == K && !hold;
+     end
+-    otpu_mem_return #(.DEPTH(ARD),.BRAM(BRAM),.NB(NL)) u_r (
++    otpu_mem_return #(.DEPTH(NL * ERD),.BDEPTH(ERD),.BRAM(1'b0),.NB(NL)) u_r (
+       .wclk(uclk),.wrst(hold),.issue(iv[m]),.port_(il[m]),.ready(ready),.used(),
+-      .valid(vm),.data(rd),.rclk(clk),.rrst(hs),.rready(1'b1),.rvalid(v),.rdata(d));
+-    always_ff @(posedge clk) begin
+-      if (hs) cnt <= '0; else cnt <= cnt + 16'(v);
+-      pop_g[m] <= cnt ^ (cnt >> 1);
+-    end
++      .valid(vm),.data(rd),.rclk(clk),.rrst(hs),.rready(1'b1),.rvalid(v),.rdata(d),.bpop(bp));
++    always_ff @(posedge clk)
++      for (int l = 0; l < NL; l++) begin
++        if (hs) cnt[l] <= '0; else cnt[l] <= cnt[l] + 7'(bp[l]);
++        pop_g[m][l] <= cnt[l] ^ (cnt[l] >> 1);
++      end
+     if (m == 0) begin : g_a
+       always_ff @(posedge clk) begin n_rvalid <= v && !crst; n_rdata <= d; end
+     end else begin : g_c

@@ -1,3 +1,8 @@
+`ifdef VERILATOR
+  `ifndef OTPU_VIVADO_MODELS
+    `define OTPU_PORTABLE_SIM
+  `endif
+`endif
 // Выход передачи 40G: ответ ARP и два потока кадров (служебные ответы и данные чтения)
 // на один AXIS MAC, переключение только между кадрами.
 //
@@ -123,6 +128,7 @@ module eth40_tx_mux (
         end
     end
 
+`ifdef OTPU_PORTABLE_SIM
     axis_register #(.DATA_WIDTH(256), .KEEP_ENABLE(1), .KEEP_WIDTH(32), .LAST_ENABLE(1),
         .ID_ENABLE(0), .DEST_ENABLE(0), .USER_ENABLE(0), .REG_TYPE(2)) u_out (
         .clk(clk), .rst(rst),
@@ -132,6 +138,14 @@ module eth40_tx_mux (
         .m_axis_tdata(m_tdata), .m_axis_tkeep(m_tkeep), .m_axis_tvalid(m_tvalid),
         .m_axis_tready(m_tready), .m_axis_tlast(m_tlast), .m_axis_tid(), .m_axis_tdest(),
         .m_axis_tuser());
+`else
+    vcu128_tx_slice u_out (
+        .aclk(clk), .aresetn(!rst),
+        .s_axis_tdata(o_tdata), .s_axis_tkeep(o_tkeep), .s_axis_tvalid(o_tvalid),
+        .s_axis_tready(o_ready), .s_axis_tlast(o_tlast),
+        .m_axis_tdata(m_tdata), .m_axis_tkeep(m_tkeep), .m_axis_tvalid(m_tvalid),
+        .m_axis_tready(m_tready), .m_axis_tlast(m_tlast));
+`endif
     assign m_tuser = 1'b0;              // TX: 1 — испортить кадр (не используется)
     assign ev_tx = m_tvalid && m_tready && m_tlast;
 

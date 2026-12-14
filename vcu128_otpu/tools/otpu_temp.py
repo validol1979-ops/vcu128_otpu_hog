@@ -2,8 +2,7 @@
 
 Регистры — окно платформы 0x40000, 0x20…0x5C (vcu128_thermal, doc/design.md
 «Температура и контроль»). Транспорт — любой объект с reg_read / reg_write /
-reg_read_many (EthTransport по 40G, Board.t, эмулятор); то же по JTAG —
-tools/jtag/thermal.tcl.
+reg_read_many (EthTransport по Ethernet, Board.t, эмулятор).
 
     python vcu128_otpu/tools/otpu_temp.py                    # одно чтение
     python vcu128_otpu/tools/otpu_temp.py --watch 2          # опрос раз в 2 с

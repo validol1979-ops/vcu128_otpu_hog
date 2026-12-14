@@ -1,0 +1,116 @@
+diff --git a/rtl/shell/otpu_afifo.sv b/rtl/shell/otpu_afifo.sv
+index fbaf102..3798797 100644
+--- a/rtl/shell/otpu_afifo.sv
++++ b/rtl/shell/otpu_afifo.sv
+@@ -29,7 +29,8 @@ module otpu_afifo #(
+   parameter int DEPTH = 16,
+   parameter bit OOO = 1'b0,
+   parameter bit RWR = 1'b0,
+-  parameter bit BRAM = 1'b0 // registered lookahead head; same handshake/credit latency
++  parameter bit BRAM = 1'b0, // registered lookahead head; same handshake/credit latency
++  parameter bit XPM_PAYLOAD = 1'b0
+ ) (
+   input  logic         wclk,
+   input  logic         wrst,
+@@ -46,6 +47,11 @@ module otpu_afifo #(
+   output logic [W-1:0] rdata,
+   output logic [$clog2(DEPTH):0] rused
+ );
++`ifdef OTPU_XILINX_XPM
++  localparam bit USE_XPM_BANK = XPM_PAYLOAD && BRAM;
++`else
++  localparam bit USE_XPM_BANK = 1'b0;
++`endif
+   localparam int AW = $clog2(DEPTH);
+   initial if (DEPTH != (1 << AW) || DEPTH < 4) $fatal(1, "otpu_afifo: DEPTH must be a power of two >= 4");
+ 
+@@ -101,7 +107,7 @@ module otpu_afifo #(
+       end
+     end
+   end
+-  always_ff @(posedge wclk) if (wput) mem[waddr] <= wdata;
++  always_ff @(posedge wclk) if (!USE_XPM_BANK && wput) mem[waddr] <= wdata;
+   if (OOO) begin : g_ooo
+     always_ff @(posedge wclk) begin
+       if (wrst) wvld <= '0;
+@@ -119,7 +125,34 @@ module otpu_afifo #(
+   end
+ 
+   // read side
+-  assign rvalid = !rrst && (rgray != wgray_r2);
++  if (!USE_XPM_BANK) assign rvalid = !rrst && (rgray != wgray_r2);
++`ifdef OTPU_XILINX_XPM
++  if (USE_XPM_BANK) begin : g_xpm_bank
++    logic head_valid;
++    wire pop = rvalid && rready;
++    wire [AW:0] next_bin = rbin + (AW+1)'(pop);
++    wire [AW:0] next_gray = (next_bin >> 1) ^ next_bin;
++    // An independent-clock BRAM has undefined data on a read/write collision.
++    // Fetch only committed addresses. Keep the head and its read credit under stall.
++    wire available = next_gray != wgray_r2;
++    wire fetch = !rrst && (!head_valid || pop) && available;
++    always_ff @(posedge rclk) begin
++      if (rrst) head_valid <= 1'b0;
++      else if (!head_valid || pop) head_valid <= available;
++    end
++    assign rvalid = !rrst && head_valid;
++    xpm_memory_sdpram #(
++      .MEMORY_PRIMITIVE("block"), .MEMORY_SIZE(W*DEPTH), .CLOCKING_MODE("independent_clock"),
++      .WRITE_DATA_WIDTH_A(W), .BYTE_WRITE_WIDTH_A(W), .READ_DATA_WIDTH_B(W),
++      .ADDR_WIDTH_A(AW), .ADDR_WIDTH_B(AW), .READ_LATENCY_B(1),
++      .WRITE_MODE_B("read_first"), .USE_MEM_INIT(0)
++    ) u_payload (
++      .clka(wclk), .ena(wput), .wea(1'b1), .addra(waddr), .dina(wdata),
++      .clkb(rclk), .enb(fetch), .addrb(next_bin[AW-1:0]), .doutb(rdata),
++      .regceb(1'b1), .rstb(1'b0), .sleep(1'b0), .injectsbiterra(1'b0), .injectdbiterra(1'b0)
++    );
++  end else
++`endif
+   if (BRAM) begin : g_bram
+     // Speculative head read: at the edge that pops the current word, the RAM
+     // registers the next word. The public pointer still moves only on a pop.
+diff --git a/rtl/shell/otpu_mem_ch.sv b/rtl/shell/otpu_mem_ch.sv
+index 78e9ee2..e11b79c 100644
+--- a/rtl/shell/otpu_mem_ch.sv
++++ b/rtl/shell/otpu_mem_ch.sv
+@@ -968,11 +968,11 @@ module otpu_mem_ch_p2 #(
+     .wdata(n2_caddr),.rclk(uclk),.rrst(a_hold),
+     .rvalid(a2_rv),.rready(a2_go),.rdata(a2_addr),.rused());
+   assign n2_cready = !a_crst && a2_wr;
+-  otpu_mem_return #(.DEPTH(ARD),.BRAM(PAYLOAD_BRAM)) u_ar (
++  otpu_mem_return #(.DEPTH(ARD),.BRAM(PAYLOAD_BRAM),.XPM_PAYLOAD(1)) u_ar (
+     .wclk(uclk),.wrst(a_hold),.issue(a_rgo),.port_(tp),.ready(ar_wr),.used(ar_used),
+     .valid(ret_a),.data(c_rdata_data),.rclk(clk),.rrst(a_hs2),.rready(ar_rr),
+     .rvalid(ar_rv),.rdata(ar_rd),.bpop());
+-  otpu_mem_return #(.DEPTH(ARD),.BRAM(PAYLOAD_BRAM)) u_a2r (
++  otpu_mem_return #(.DEPTH(ARD),.BRAM(PAYLOAD_BRAM),.XPM_PAYLOAD(1)) u_a2r (
+     .wclk(uclk),.wrst(a_hold),.issue(a2_go),.port_(tp2),.ready(a2_rok),.used(a2_used),
+     .valid(ret_a2),.data(c_rdata_data),.rclk(clk),.rrst(a_hs2),.rready(1'b1),
+     .rvalid(a2_rvalid),.rdata(a2_rdata),.bpop());
+@@ -989,7 +989,7 @@ module otpu_mem_ch_p2 #(
+   otpu_p2_request_fifo #(.W(DW), .DEPTH(XQD), .RWR(1'b1), .BRAM(PAYLOAD_BRAM)) u_xd (.wclk(xclk), .wrst(x_hs2), .wvalid(xd_wv),
+     .wready(xd_wr), .wdata(xd_wd), .rclk(uclk),
+     .rrst(x_hold), .rvalid(xd_rv), .rready(xd_rr), .rdata(xd_rd), .rused());
+-  otpu_mem_return #(.DEPTH(XRD),.BRAM(PAYLOAD_BRAM)) u_xr (
++  otpu_mem_return #(.DEPTH(XRD),.BRAM(PAYLOAD_BRAM),.XPM_PAYLOAD(1)) u_xr (
+     .wclk(uclk),.wrst(x_hold),.issue(x_rgo),.port_(tp),.ready(xr_wr),.used(xr_used),
+     .valid(ret_x),.data(c_rdata_data),.rclk(xclk),.rrst(x_hs2),.rready(xr_rr),
+     .rvalid(xr_rv),.rdata(xr_rd),.bpop());
+@@ -2202,6 +2202,7 @@ endmodule
+ // one narrow FIFO of issue-order bank IDs. A reservation lasts until read pop.
+ module otpu_mem_return #(parameter int DEPTH=256, parameter bit BRAM=1, parameter int NB=2,
+                          parameter int BDEPTH=DEPTH,   // a bank's depth (default: the order's)
++                         parameter bit XPM_PAYLOAD=0,
+                          localparam int BW = (NB > 1) ? $clog2(NB) : 1) (
+   input logic wclk,wrst,issue,
+   input logic [BW-1:0] port_,
+@@ -2222,7 +2223,7 @@ module otpu_mem_return #(parameter int DEPTH=256, parameter bit BRAM=1, paramete
+     .wclk,.wrst,.wvalid(issue),.wready(ready),.wdata(port_),.wslot('0),.wcommit(),.wused(used),
+     .rclk,.rrst,.rvalid(route_v),.rready(pop),.rdata(route_d),.rused());
+   for(genvar p=0;p<NB;p++) begin:g_bank
+-    otpu_afifo #(.W(512),.DEPTH(BDEPTH),.BRAM(BRAM)) u_data(
++    otpu_afifo #(.W(512),.DEPTH(BDEPTH),.BRAM(BRAM),.XPM_PAYLOAD(XPM_PAYLOAD)) u_data(
+       .wclk,.wrst,.wvalid(valid[p]),.wready(bank_ready[p]),.wdata(data[p]),.wslot('0),.wcommit(),.wused(),
+       .rclk,.rrst,.rvalid(bank_v[p]),.rready(bank_pop[p]),.rdata(bank_d[p]),.rused());
+     assign bank_pop[p]=pop && route_d==BW'(p);
+

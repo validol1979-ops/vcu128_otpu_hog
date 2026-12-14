@@ -1,15 +1,3 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: validol1979-ops <225744605+validol1979-ops@users.noreply.github.com>
-Date: Fri, 23 Oct 2026 12:37:20 +0300
-Subject: [PATCH 08/12] fit_embed: int8 embedding table where an fp32 one takes
- over half a slice's DRAM (chat, serve)
-
-qwen35.EMBED_F32_MAX (2 GiB, half a 4 GiB card) kept Qwen3.5-2B's 1.9 GiB fp32 table, and at S > 1
-every slice holds it: at S = 4 with 2 GiB a slice the image was 2263 MiB (cap 2048). After the
-configuration is known (make_backend), chat and serve take Spec.embed int8 when 4 * vocab * hidden >
-cfg.DRAM_BYTES / 2: 823 MiB a slice (cap 2048), 983 MiB (cap 32768). S = 2 (4 GiB a slice) unchanged.
-tests/test_fit_embed.py. VCU128 S = 4 (07B2A8C): Qwen3.5-2B 66.3 tok/s, 16 tokens = ISA bit for bit.
-
 diff --git a/opentpu/host/chat.py b/opentpu/host/chat.py
 index 23cd71ae..4e60ac96 100644
 --- a/opentpu/host/chat.py
@@ -90,3 +78,4 @@ index 00000000..4d4488f0
 +    i8 = _spec("int8")
 +    assert fit_embed(i8, Config(S=4, DRAM_BYTES=2 << 30)) is i8
 +    assert fit_embed(replace(s, vocab=1000), Config(S=4, DRAM_BYTES=2 << 30)).embed == "f32"
+

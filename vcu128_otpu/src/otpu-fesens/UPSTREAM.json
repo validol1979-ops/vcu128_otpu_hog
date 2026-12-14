@@ -3,70 +3,187 @@
   "upstream_url": "https://github.com/FeSens/openTPU.git",
   "commit": "f237dab2f196855a59a083b1454786df8f01291f",
   "commit_date": "2026-10-14",
-  "copied_from": "../external/rtl/opentpu-fesens/patched (upstream + patches/)",
-  "copied_on": "2026-10-23",
+  "copied_from": "verified staged patch series (no commits); sync_copy.sh --staged-series",
+  "copied_on": "2026-12-09",
   "license_spdx": "Apache-2.0",
   "files": "rtl/{top,mxu,vpu,mem,seq,dma,shell,tech/xilinxus,tech/generic}, rtl/boards/bcu1525/otpu_bcu_sys.sv (generic: otpu_board + otpu_mem_ch per channel), boards/ypcb-00338/constraints/{otpu_mem_ch,otpu_clk2x}.tcl; paths kept",
   "local_patches": [
     {
       "file": "patches/0001-otpu_bcu_sys-ARD-parameter-otpu_mem_ch-read-credits-.patch",
-      "subject": "[PATCH 01/12] otpu_bcu_sys: ARD parameter (otpu_mem_ch read credits per channel)",
-      "sha256": "76152745ba3ed0286f4130bedbe06cd479e3134b98529e6f2cb1c93077b78047"
+      "subject": "[PATCH 01/13] otpu_bcu_sys: ARD parameter (otpu_mem_ch read credits per channel)",
+      "sha256": "3dfc580ff784e5d22f9c7248a82a2a4eeea157f5ae23d4377458c4ab6cfdcc18"
     },
     {
       "file": "patches/0002-chat-backend-isa-in-OTPU_TARGET-s-configuration-the-.patch",
-      "subject": "[PATCH 02/12] chat: --backend isa in OTPU_TARGET's configuration; the configuration in the log",
-      "sha256": "45b99b5983de1d9360324559a46c2a3d3b283fc582e11add16aa451368c74785"
+      "subject": "[PATCH 02/13] chat: --backend isa in OTPU_TARGET's configuration; the configuration in the log",
+      "sha256": "9432d5f0a10621d73848c4416914cdea4944bf36c07785a08196f3302e455f2b"
     },
     {
       "file": "patches/0003-otpu_bcu_sys-MXU_E-parameter-the-MXU-s-epilogue-lane.patch",
-      "subject": "[PATCH 03/12] otpu_bcu_sys: MXU_E parameter (the MXU's epilogue lanes) to otpu_board",
-      "sha256": "788c62415110a299e2bb412d2559206b26c1e88bd45c8571ec42a509620a30f5"
+      "subject": "[PATCH 03/13] otpu_bcu_sys: MXU_E parameter (the MXU's epilogue lanes) to otpu_board",
+      "sha256": "fb69ddb26a274c7b808bc0e0a350d19bbf8311a6394e081d0d5b016d00a71530"
     },
     {
       "file": "patches/0004-otpu_board-CH_LOG2-otpu_bcu_sys-SLL-per-channel-at-a.patch",
-      "subject": "[PATCH 04/12] otpu_board CH_LOG2; otpu_bcu_sys: SLL per channel at any S, SLL2 (two SLR crossings), CH_LOG2",
-      "sha256": "657458992f0ea1c46c50d95b3848739b418ab104dd7ee7f9eec7921797a22e5d"
+      "subject": "[PATCH 04/13] otpu_board CH_LOG2; otpu_bcu_sys: SLL per channel at any S, SLL2 (two SLR crossings), CH_LOG2",
+      "sha256": "3f9f97f84583b5f3016a1530384ace96354ad1f474523c32b6f2dd2e1ec90507"
     },
     {
       "file": "patches/0005-gemma4-ple_S-for-a-PLE-record-s-blocks-was-S-easily-.patch",
-      "subject": "[PATCH 05/12] gemma4: ple_S for a PLE record's blocks (was S, easily taken for the slice count)",
-      "sha256": "b60a4b00b8a27ca8b966c7e189a170d8a5d5bea383dffdfaddf3c234b160b059"
+      "subject": "[PATCH 05/13] gemma4: ple_S for a PLE record's blocks (was S, easily taken for the slice count)",
+      "sha256": "8add8e6e7def3b1bc4bfceafc05dcec4962e3c051d261afbfbf7afcd2c5fb965"
     },
     {
       "file": "patches/0006-offload-BackendDram-writes-every-slice-host-row-mail.patch",
-      "subject": "[PATCH 06/12] offload: BackendDram writes every slice (host row mailboxes at S > 1)",
-      "sha256": "b7935d4fd6d1b9dc3b9d6dc6c7f1681a4de2117ae971a60c2b63ba4c26ebffa3"
+      "subject": "[PATCH 06/13] offload: BackendDram writes every slice (host row mailboxes at S > 1)",
+      "sha256": "b66dd9e2702173023d4e3c35dfd56798acf843a944431d0b1a24c375b87daacf"
     },
     {
       "file": "patches/0007-KV-head-replication-for-n_kv-S-KVDesc-rep-Qwen3-Qwen.patch",
-      "subject": "[PATCH 07/12] KV-head replication for n_kv < S (KVDesc rep): Qwen3 / Qwen3.5 / LFM2 at S > n_kv",
-      "sha256": "caf5a78c0178b25b4d77f2d2db9f213ceaccc545334d744fd78451818cb7e3bc"
+      "subject": "[PATCH 07/13] KV-head replication for n_kv < S (KVDesc rep): Qwen3 / Qwen3.5 / LFM2 at S > n_kv",
+      "sha256": "18e3fdf12c2f2e242191b7b44e7f48904c08197fdf06f2a677c59485ee24e143"
     },
     {
       "file": "patches/0008-fit_embed-int8-embedding-table-where-an-fp32-one-tak.patch",
-      "subject": "[PATCH 08/12] fit_embed: int8 embedding table where an fp32 one takes over half a slice's DRAM (chat, serve)",
-      "sha256": "86ac40069986a002066638d016c33dfb2d91dea18ec563db05c23c4f38e1aa50"
+      "subject": "[PATCH 08/13] fit_embed: int8 embedding table where an fp32 one takes over half a slice's DRAM (chat, serve)",
+      "sha256": "11bf411732d05d7d66ba6e3b9240e7310d37aa03d128f088deedf29c9e7bdf6e"
     },
     {
       "file": "patches/0009-gemma4-Gemma-4-on-S-2-4-slices-Qwen3-sharding-KV-rep.patch",
-      "subject": "[PATCH 09/12] gemma4: Gemma 4 on S = 2 / 4 slices (Qwen3 sharding, KV replication, per-slice fit)",
-      "sha256": "bc1d324fc86a7f0909614cf66dcc8162fa2035b26060ce04df94aa978dac9d2d"
+      "subject": "[PATCH 09/13] gemma4: Gemma 4 on S = 2 / 4 slices (Qwen3 sharding, KV replication, per-slice fit)",
+      "sha256": "31bcd67e4800f78ebf15c67499be138d154fe2902a4979826cb2d64e9f0cef12"
     },
     {
       "file": "patches/0010-serve-get_server_info-reports-the-configuration-and-.patch",
-      "subject": "[PATCH 10/12] serve: /get_server_info reports the configuration and the card (config, device)",
-      "sha256": "2032fab13097ed807a68208e808ad656ca420ecef5b9dd569d7b0900c223f6e4"
+      "subject": "[PATCH 10/13] serve: /get_server_info reports the configuration and the card (config, device)",
+      "sha256": "354bb2b13c84570fbb83265fa26132973d295d83bc4f0c7a07745e756bc474f5"
     },
     {
       "file": "patches/0011-board-a-hung-generate-run-is-reported-and-bounded-TO.patch",
-      "subject": "[PATCH 11/12] board: a hung generate run is reported and bounded (TOKEN_TIMEOUT 60 s, hang_report); serve: stack dump on SIGUSR1",
-      "sha256": "495dcf1d51ed7eb9283363fd9163ff91e59ea19c1b077c5e4c76804ce43bc537"
+      "subject": "[PATCH 11/13] board: a hung generate run is reported and bounded (TOKEN_TIMEOUT 60 s, hang_report); serve: stack dump on SIGUSR1",
+      "sha256": "2d900fb9c21ee6ab17ce05cf7bb4557dc96cf4fa43b79382d6498ee5ba7dc5bc"
     },
     {
       "file": "patches/0012-board-the-host-s-stop-word-to-every-slice-a-multi-sl.patch",
-      "subject": "[PATCH 12/12] board: the host's stop word to every slice (a multi-slice generate run hung on a stop)",
-      "sha256": "9b6900287a30cf1df30295d7e1642eb042b29a8ab77833c1b89f37a31c2e949e"
+      "subject": "[PATCH 12/13] board: the host's stop word to every slice (a multi-slice generate run hung on a stop)",
+      "sha256": "2a55b336190234e3ccea81020964e344e7b78ec2fc29eb3c0f07b423f95aa2eb"
+    },
+    {
+      "file": "patches/0013-coll-prefetch-four-ordered-gather-reads-across-SLR-c.patch",
+      "subject": "[PATCH 13/13] coll: prefetch four ordered gather reads across SLR crossings",
+      "sha256": "f12c9111a3bc3f0f16ce8666e27e0758a3bc40f1954d3280498791e77b502d4b"
+    },
+    {
+      "file": "patches/0014-MXU-ISA.patch",
+      "subject": "[PATCH 14/19] =?UTF-8?q?MXU:=20=D0=B4=D0=B2=D0=B0=20=D0=BF=D0=BE?=",
+      "sha256": "19dbecfdb80ce641dd95e0336a6d9a107d34294cb5fee9a5612f68baef1266ee"
+    },
+    {
+      "file": "patches/0015-FIFO-BRAM-OOO.patch",
+      "subject": "[PATCH 15/19] =?UTF-8?q?FIFO:=20=D1=81=D0=B8=D0=BD=D1=85=D1=80?=",
+      "sha256": "caff9841741b40e64e0a64776108962529d53976f7a9fcae80ab6218eb0b6e5f"
+    },
+    {
+      "file": "patches/0016-S4-native-BRAM-mem_ch.patch",
+      "subject": "[PATCH 16/19] =?UTF-8?q?S4:=20=D0=B4=D0=B2=D0=B0=20native-=D0=BF?=",
+      "sha256": "0249f147b9f8d6429f7ef2435004f09209b654eb1b43752fc165a209329a33fd"
+    },
+    {
+      "file": "patches/0017-Board-TMEM-SID.patch",
+      "subject": "[PATCH 17/19] =?UTF-8?q?Board:=20=D1=81=D0=BD=D0=B8=D0=BC=D0=BE?=",
+      "sha256": "1be8b07a21fc3e3771680b03da97e60aea9fa335f2c4a8c1eabac0cfd7a40234"
+    },
+    {
+      "file": "patches/0018-S4-wide-URAM-FIFO-BRAM-WIP-03.11.patch",
+      "subject": "[PATCH 18/19] =?UTF-8?q?S4=20wide:=20URAM-=D0=B8=D0=BD=D1=84?=",
+      "sha256": "b86768493ce3f639919367b4fa4c73a2b507f66cd0fc8a7889192077164e3089"
+    },
+    {
+      "file": "patches/0019-afifo-untyped-RAM_STYLE-localparam-Vivado-2024.2-rej.patch",
+      "subject": "[PATCH 19/19] =?UTF-8?q?afifo:=20untyped=20RAM=5FSTYLE=20localpar?=",
+      "sha256": "b2e21809ce06e30a647d7030c55744083a0f0be5f42cc93db41cba675d9f6811"
+    },
+    {
+      "file": "patches/0020-core-cycle-exact-precompute.patch",
+      "subject": "[PATCH] Precompute LOOP and P2 feed addresses without adding cycles",
+      "sha256": "cd361fa67d4820b9bd9a4c72192a84ea17e1a06ec6e683899504e70577756425"
+    },
+    {
+      "file": "patches/0021-mem_ch-P4-four-controller-lanes-and-three-read-only-.patch",
+      "subject": "[PATCH] mem_ch P4: four controller lanes and three read-only contexts",
+      "sha256": "78bcca0a7f852ce2224e91f056de4fb066d9f5a8ca26471fa62928915632cdf5"
+    },
+    {
+      "file": "patches/0022-MXU-P4-packed-FP4-four-M1-streams-on-the-four-column.patch",
+      "subject": "[PATCH] MXU P4: packed FP4, four M1 streams on the four columns (two",
+      "sha256": "650454301a2ddb6c6b403f5c9f6dd2e7aea98045a44456466c23dd51d90c6cf8"
+    },
+    {
+      "file": "patches/0023-mem_ch-P4-lane-round-robin-without-a-loop-temporary-.patch",
+      "subject": "[PATCH] mem_ch P4: lane round robin without a loop temporary",
+      "sha256": "2996332440b54e2e8cdf9c605a2d307d3ee05e96d73e7390918e0b2669b8e729"
+    },
+    {
+      "file": "patches/0024-MXU-P4-INT8-M1-as-four-streams-one-a-column.patch",
+      "subject": "[PATCH] MXU P4: INT8 M1 as four streams, one a column",
+      "sha256": "670d9e50356ce24141c5a5cdb2c078b8b560f28a64903f6f6d8fbc58a93451c8"
+    },
+    {
+      "file": "patches/0025-mem_ch-P4-EXT_RET-the-ordered-returns-beside-the-sli.patch",
+      "subject": "[PATCH] mem_ch P4: EXT_RET, the ordered returns beside the slice",
+      "sha256": "b2efc419d4ea1ecc1a8531bff528ed081931d280d9dd3fc814bba4bec5735bad"
+    },
+    {
+      "file": "patches/0026-P4-resources-shallow-distributed-return-banks-with-l.patch",
+      "subject": "[PATCH] P4 resources: shallow distributed return banks with lane",
+      "sha256": "ed16493f68aa22d4854330ef04bdf400a1de21887261fa72b1d1ace5ff4fb62d"
+    },
+    {
+      "file": "patches/0027-board-P4-128-B-read-beats-in-flight-a-channel-otpu_n.patch",
+      "subject": "[PATCH] board P4: 128 B read beats in flight a channel",
+      "sha256": "895d6acff6d2e1a93e0c0243598860f3cc2c85c0d6c0d3a0b683c8bffde61edf"
+    },
+    {
+      "file": "patches/0028-MXU-P4-feeds-3-4-straight-on-the-native-channels-otp.patch",
+      "subject": "[PATCH] MXU P4: feeds 3/4 straight on the native channels (otpu_mxu_stream_feed)",
+      "sha256": "379b3d67fc1892a6f8f78921ab9f2b7b6b86ba6e2903c81121b6fc08a28a7deb"
+    },
+    {
+      "file": "patches/0029-MXU-declare-pop-before-the-P2-P4-feeds-Vivado-bound-.patch",
+      "subject": "[PATCH] MXU: declare pop before the P2/P4 feeds (Vivado bound an",
+      "sha256": "12e06ccee195ce61002be869282be3456241cbad7b5d1792871d5eef653c2f7f"
+    },
+    {
+      "file": "patches/0030-vivado-xpm-memory-backend.patch",
+      "subject": "Vivado XPM storage for technology RAM and synchronous queues",
+      "sha256": "93a78f6af83ada5a762d47337323a96e71f70d74b255f186e92b67f777a049bf"
+    },
+    {
+      "file": "patches/0031-p2-ordered-request-xpm-fifo.patch",
+      "subject": "P2: use XPM async FIFOs for stallable ordered requests",
+      "sha256": "f489bd3d6db7d98e55e5c16964d7b25c1f385656058fbca0b02d51250652292b"
+    },
+    {
+      "file": "patches/0032-sim-use-public-dsp48-ports.patch",
+      "subject": "Keep generic PE internal assertions on the behavioral DSP model",
+      "sha256": "3792d4041a00b4626e7f425e41379a031c8cb9c9f67e50639a6a8570d65f3a34"
+    },
+    {
+      "file": "patches/0033-p2-read-committed-xpm-return-banks.patch",
+      "subject": "P2: fetch committed return-bank data using independent-clock XPM BRAM",
+      "sha256": "44e9cbce204b6f2cfc37dbb7ac19bd08bde644256f751547140e32cc22dfa88e"
+    },
+    {
+      "file": "patches/0034-quant-store-skid.patch",
+      "subject": "Slice: register quantizer store backpressure",
+      "sha256": "1409f65ecbadaa42d7809435f9c812d5083f98d181a081cc3ce2a93f88a75e7a"
+    },
+    {
+      "file": "patches/0035-native-b-valid-lookahead.patch",
+      "subject": "Native DRAM: register the B return merge readiness",
+      "sha256": "9b4f6629fd7e83f71f2da93b1b64cc09ba6960037006d331d473a641f792be57"
     }
-  ]
+  ],
+  "private_library_commit": "18f6622ee48284676101641cf85a89392914e118",
+  "prospective_patch_evidence": "vcu128_otpu/doc/evidence/s4_p2_core_timing_20261110/series"
 }

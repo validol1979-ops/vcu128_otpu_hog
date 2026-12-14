@@ -1,0 +1,7 @@
+vcu128_otpu/ip_f450/hbm_0/hbm_0.xci
+vcu128_otpu/ip/eth1g_sgmii/eth1g_sgmii.xci
+vcu128_otpu/ip/vcu128_control_cdc/vcu128_control_cdc.xci
+vcu128_otpu/ip/vcu128_control_xbar/vcu128_control_xbar.xci
+vcu128_otpu/ip/vcu128_dma_slice/vcu128_dma_slice.xci
+vcu128_otpu/ip/vcu128_hbm_addr_slice/vcu128_hbm_addr_slice.xci
+vcu128_otpu/ip/vcu128_tx_slice/vcu128_tx_slice.xci

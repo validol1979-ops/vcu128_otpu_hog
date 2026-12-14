@@ -137,6 +137,10 @@ module otpu_native_dram #(
   output logic [D*8-1:0]    b_rdata,
   output logic              wr_idle,
   output logic              rd_idle,    // no A or B read in flight (taken, its data not yet out)
+  // Cumulative byte counters since adapter reset. B is split by its existing
+  // DMA/MXU tag; A counts logical 32-byte requests, native counts physical64B.
+  output logic [1:0][63:0] st_b_read_bytes,
+  output logic [63:0] st_a_read_bytes, st_native_read_bytes, st_native_return_bytes,
   // native memory masters, one per channel ([1:0] = channel)
   output logic [1:0]        n_cvalid,
   input  logic [1:0]        n_cready,
@@ -505,7 +509,23 @@ module otpu_native_dram #(
     end
 
   // ------------------------------------------------------------------ merge
-  wire b_out = (bt_n != 0) && (rb_n[0] != 0) && (rb_n[1] != 0);
+  // The next merge needs its order tag and one beat from each channel. A push leaves its
+  // queue nonempty. Without a push, one entry remains only when the current merge holds it.
+  logic b_out;
+  logic [1:0] rb_nonempty_n;
+  for (genvar c = 0; c < 2; c++) begin : g_rb_nonempty
+    assign rb_nonempty_n[c] = (n_rvalid[c] && tgh[c].k == K_B) ||
+                              ((rb_n[c] >> 1) != 0) || (rb_n[c][0] && !b_out);
+  end
+  wire bt_nonempty_n = (b_take && !b_we) || ((bt_n >> 1) != 0) || (bt_n[0] && !b_out);
+  always_ff @(posedge clk)
+    if (rst) b_out <= 1'b0;
+    else b_out <= bt_nonempty_n && (&rb_nonempty_n);
+`ifndef SYNTHESIS
+  always @(posedge clk)
+    if (!rst && b_out !== ((bt_n != 0) && (rb_n[0] != 0) && (rb_n[1] != 0)))
+      $fatal(1, "otpu_native_dram: merge valid disagrees with queued tags and beats");
+`endif
   // the oldest A read, registered (the order FIFO's LUT RAM read stays out of the run-beat and
   // word select into a_rdata): after a pop the next entry (written at least a cycle before), or
   // the entry pushed into an empty queue
@@ -797,7 +817,6 @@ module otpu_native_dram #(
 
   // every copy of the B FIFO's tail is the tail
   bit rst_seen;                                 // (registers start arbitrary)
-  initial rst_seen = 1'b0;
   always_ff @(posedge clk) begin
     if (rst) rst_seen <= 1'b1;
     if (!rst && rst_seen)
@@ -917,5 +936,61 @@ module otpu_native_dram #(
         endcase
       end
     end
+`endif
+  always_ff @(posedge clk)
+    if (rst) begin
+      st_b_read_bytes <= '0; st_a_read_bytes <= '0;
+      st_native_read_bytes <= '0; st_native_return_bytes <= '0;
+    end else begin
+      if (b_take && !b_we) st_b_read_bytes[b_tag] <= st_b_read_bytes[b_tag] + 64'(D);
+      if (a_take && !a_we) st_a_read_bytes <= st_a_read_bytes + 64'd32;
+      st_native_read_bytes <= st_native_read_bytes
+        + 64'd64 * 64'($countones(n_cvalid & n_cready & ~n_cwe));
+      st_native_return_bytes <= st_native_return_bytes + 64'd64 * 64'($countones(n_rvalid));
+    end
+
+endmodule
+
+
+// P2 stream1 frontend. Reuses the proven D128 half matching/CHASH/APF engine
+// in an isolated read context. Stream tag1 survives B ordering; writes and SW
+// belong exclusively to context0. A2 waits through context0 writes and drops
+// both caches throughout that interval, so the first dependent A2 read misses
+// after wr_idle. Board flush covers host writes between runs/LOAD/WAITW.
+module otpu_native_dram_p2 #(
+  parameter int D=128,RD=128,AD=64,APF=32,
+  parameter bit CHASH=1
+)(
+  input logic clk,rst,a_flush,write_idle,
+  input logic a_req,input logic [31:0] a_addr,output logic a_rdy,
+  output logic a_rvalid,output logic [255:0] a_rdata,
+  input logic b_req,input logic [31:0] b_addr,output logic b_rdy,
+  output logic b_rvalid,output logic [D*8-1:0] b_rdata,
+  output logic rd_idle,
+  output logic [63:0] st_b_read_bytes,st_a_read_bytes,st_native_read_bytes,st_native_return_bytes,
+  output logic [1:0] n_cvalid,input logic [1:0] n_cready,
+  output logic [1:0][24:0] n_caddr,
+  input logic [1:0] n_rvalid,input logic [1:0][511:0] n_rdata
+);
+  logic ardy,btag;
+  logic [1:0] we,wv;
+  logic [1:0][63:0] bbytes;
+  assign a_rdy=ardy && write_idle;
+  assign st_b_read_bytes=bbytes[1];
+  otpu_native_dram #(.D(D),.RD(RD),.AD(AD),.APF(APF),.CHASH(CHASH)) u_stream(
+    .clk,.rst,.a_flush(a_flush || !write_idle),
+    .a_rdy_x(ardy),.a_req_x(a_req && write_idle),.a_we_x(1'b0),.a_addr_x(a_addr),
+    .a_wdata_x('0),.a_be_x('0),.a_rvalid,.a_rdata,
+    .sw_rdy(),.sw_req(1'b0),.sw_addr('0),.sw_wdata('0),.sw_be('0),
+    .b_rdy,.b_req,.b_tag(1'b1),.b_we(1'b0),.b_wmask('0),.b_wdata('0),.b_addr,
+    .b_par(^b_addr[31:5]),.b_rvalid,.b_rtag(btag),.b_rdata,
+    .wr_idle(),.rd_idle,.st_b_read_bytes(bbytes),.st_a_read_bytes,.st_native_read_bytes,.st_native_return_bytes,
+    .n_cvalid,.n_cready,.n_cwe(we),.n_caddr,.n_wvalid(wv),.n_wready(2'b11),
+    .n_wdata(),.n_wmask(),.n_rvalid,.n_rdata,.n_wdone('0));
+`ifndef SYNTHESIS
+  always @(posedge clk) if(!rst) begin
+    if(|we || |wv) $fatal(1,"P2 read frontend issued a write");
+    if(b_rvalid && !btag) $fatal(1,"P2 stream tag lost");
+  end
 `endif
 endmodule

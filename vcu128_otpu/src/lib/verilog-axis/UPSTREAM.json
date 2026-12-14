@@ -6,6 +6,16 @@
   "copied_from": "../external/rtl/verilog-axis/upstream",
   "copied_on": "2026-10-19",
   "license_spdx": "MIT",
-  "files": "rtl/axis_fifo.v, rtl/axis_register.v; paths kept",
-  "local_patches": []
+  "files": "rtl/axis_fifo.v, rtl/axis_register.v, rtl/axis_adapter.v, rtl/axis_async_fifo.v, rtl/axis_async_fifo_adapter.v, syn/vivado/axis_async_fifo.tcl; paths kept",
+  "local_patches": [],
+  "additional_copy": {
+    "date": "2026-10-29",
+    "purpose": "isolated1G MAC/AXIS256 component validation",
+    "files_sha256": {
+      "rtl/axis_adapter.v": "42e8a1289d4aa2dfd90785c983d3f5790c9c4a2cb957cfd42ea1d39435032c67",
+      "rtl/axis_async_fifo.v": "fe5ff09a96a5f6fd13606529e0265f3e44aca308dcd83121f963f1dc7d53fb40",
+      "rtl/axis_async_fifo_adapter.v": "9dc661b88d459a318e40722df277720fe64ef4309230462e8538b1a44da1d57c",
+      "syn/vivado/axis_async_fifo.tcl": "3f57cca60ad8151c329b5ef29c816005e52e1e20943c42f1b3eb2a134e7da839"
+    }
+  }
 }

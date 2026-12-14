@@ -1,0 +1,196 @@
+diff --git a/docs/afifo_bram.md b/docs/afifo_bram.md
+new file mode 100644
+index 00000000..e74c8528
+--- /dev/null
++++ b/docs/afifo_bram.md
+@@ -0,0 +1,27 @@
++# BRAM payload для otpu_afifo
++
++`BRAM=0` — прежняя distributed RAM и асинхронное чтение. `BRAM=1` —
++синхронное чтение block RAM с предвыборкой головы. Параметр добавлен последним,
++чтобы сохранить прежние позиционные параметры. Глубина — степень двойки ≥4.
++
++На фронте чтения RAM получает адрес следующей головы, если текущая действительно
++передана (`rvalid && rready`), иначе текущей. Сам указатель меняется только при
++передаче. Указатели Gray, два синхронизатора, все used/ready/valid и OOO commit
++сохраняются. Между записью payload и видимостью нового указателя у читателя
++достаточно времени для подготовки головы. RAM и регистр головы не сбрасываются;
++данные при rvalid=0 не определены. Внешний интерфейс при valid=1 сохраняет такты.
++
++OOO по-прежнему использует bitmap готовых слотов и продвигает commit frontier
++на один слот за такт. Присваивать Gray-указателю приращение 2 ради двух возвратов
++нельзя. Экспериментальный двухполосный mem_ch использует отдельные payload-банки
++и узкую очередь порядка, а не два одновременных writer одного afifo.
++
++Измерено в Verilator 5.050: `tests/test_afifo_bram.py` — **24 passed, 0 skipped**.
++W=512; DEPTH4/16/256; OOO0/1 × RWR0/1; полупериоды w/r 2222/2500 и2500/2000ps,
++сдвиг713ps. В каждом запуске 13 reset epochs, wrap, stalled reader, дырки/случайный
++порядок OOO. Две реализации сравниваются каждый valid-такт вместе с ready,
++commit, used; независимый sequence/epoch oracle проверяет сами данные.
++
++Команда: `python -m pytest -q -s tests/test_afifo_bram.py --basetemp=<отдельный tmp>`.
++Сборка каждого теста ограничена двумя make jobs. BRAM inference, размещение,
++ресурсная экономия и CDC implementation checks синтезом не проверялись.
+diff --git a/rtl/shell/otpu_afifo.sv b/rtl/shell/otpu_afifo.sv
+index 34b04c54..644272f0 100644
+--- a/rtl/shell/otpu_afifo.sv
++++ b/rtl/shell/otpu_afifo.sv
+@@ -28,7 +28,8 @@ module otpu_afifo #(
+   parameter int W = 32,
+   parameter int DEPTH = 16,
+   parameter bit OOO = 1'b0,
+-  parameter bit RWR = 1'b0
++  parameter bit RWR = 1'b0,
++  parameter bit BRAM = 1'b0 // registered lookahead head; same handshake/credit latency
+ ) (
+   input  logic         wclk,
+   input  logic         wrst,
+@@ -48,7 +49,8 @@ module otpu_afifo #(
+   localparam int AW = $clog2(DEPTH);
+   initial if (DEPTH != (1 << AW) || DEPTH < 4) $fatal(1, "otpu_afifo: DEPTH must be a power of two >= 4");
+ 
+-  (* ram_style = "distributed" *) logic [W-1:0] mem [DEPTH];
++  localparam string RAM_STYLE = BRAM ? "block" : "distributed";
++  (* ram_style = RAM_STYLE *) logic [W-1:0] mem [DEPTH];
+   logic [AW:0] wbin, wgray, rbin, rgray;
+   (* ASYNC_REG = "TRUE" *) logic [AW:0] rgray_w1, rgray_w2;   // read pointer, in wclk
+   (* ASYNC_REG = "TRUE" *) logic [AW:0] wgray_r1, wgray_r2;   // write pointer, in rclk
+@@ -116,7 +118,20 @@ module otpu_afifo #(
+ 
+   // read side
+   assign rvalid = !rrst && (rgray != wgray_r2);
+-  assign rdata  = mem[rbin[AW-1:0]];
++  if (BRAM) begin : g_bram
++    // Speculative head read: at the edge that pops the current word, the RAM
++    // registers the next word. The public pointer still moves only on a pop.
++    // A newly committed word crosses two pointer synchronizers before rvalid;
++    // its data has therefore settled before this registered head is exposed.
++    // No output skid slot is retired early: wused/rused and Gray CDC are exactly
++    // the legacy pointers, including OOO's contiguous commit frontier.
++    logic [W-1:0] head;
++    wire [AW-1:0] ra = rbin[AW-1:0] + AW'(rvalid && rready);
++    always_ff @(posedge rclk) head <= mem[ra];
++    assign rdata = head;
++  end else begin : g_lutram
++    assign rdata = mem[rbin[AW-1:0]];
++  end
+   assign rused  = g2b(wgray_r2) - rbin;
+   always_ff @(posedge rclk) begin
+     if (rrst) begin
+diff --git a/tests/rtl/tb_afifo_bram.sv b/tests/rtl/tb_afifo_bram.sv
+new file mode 100644
+index 00000000..b35766cc
+--- /dev/null
++++ b/tests/rtl/tb_afifo_bram.sv
+@@ -0,0 +1,84 @@
++// Cycle-by-cycle BRAM/LUTRAM comparison plus an independent sequence oracle.
++// OOO arrivals reserve at most DEPTH slots, may leave holes and wrap repeatedly.
++module tb_afifo_bram;
++  timeunit 1ps; timeprecision 1ps;
++  parameter int DEPTH=16, OOO=1, RWR=0, WT=2222, RT=2500;
++  localparam int W=512, AW=$clog2(DEPTH);
++  bit wc=0, rc=0, rst=1, wvalid=0, rready=0;
++  always #(WT) wc=~wc;
++  initial begin #713; forever #(RT) rc=~rc; end
++  logic [W-1:0] wd, q[2];
++  logic [AW-1:0] slot;
++  logic [1:0] wr, cm, rv;
++  logic [AW:0] wu[2], ru[2];
++  int epoch=0, issued=0, received=0, written=0, comparisons=0;
++  int pending[DEPTH];
++  bit active[DEPTH];
++  logic [31:0] rng=32'hfc53810d;
++  function automatic logic[W-1:0] word_(input int n, input int ep);
++    for(int j=0;j<W/32;j++) word_[32*j+:32]=32'(n*37+j*7919)^32'(ep*65537)^32'h5da37bc1;
++  endfunction
++  for(genvar b=0;b<2;b++) begin:g_fifo
++    otpu_afifo #(.W(W),.DEPTH(DEPTH),.OOO(OOO),.RWR(RWR),.BRAM(b)) fifo(
++      .wclk(wc),.wrst(rst),.wvalid,.wready(wr[b]),.wdata(wd),.wslot(slot),
++      .wcommit(cm[b]),.wused(wu[b]),.rclk(rc),.rrst(rst),.rvalid(rv[b]),.rready,
++      .rdata(q[b]),.rused(ru[b]));
++  end
++  always @(posedge wc) begin
++    if(!rst) begin
++      if(wr[0]!==wr[1] || cm[0]!==cm[1] || wu[0]!==wu[1]) $fatal(1,"write interface differs");
++      if(wvalid && (OOO || wr[0])) begin
++        written++;
++        if(OOO) active[slot]=0;
++      end
++    end
++    rng <= {rng[30:0],rng[31]^rng[21]^rng[1]^rng[0]};
++  end
++  always @(posedge rc) if(!rst) begin
++    if(rv[0]!==rv[1] || ru[0]!==ru[1]) $fatal(1,"read interface differs");
++    if(rv[0]) begin
++      if(q[0]!==q[1] || q[1]!==word_(received,epoch))
++        $fatal(1,"head data epoch%0d seq%0d LUT=%h BRAM=%h",epoch,received,q[0],q[1]);
++      comparisons++;
++      if(rready) received++;
++    end
++  end
++  always @(negedge rc) rready = !rst && ((rng>>7)%100>=40);
++  task automatic feed(input int count);
++    for(int cycle_=0;cycle_<count;cycle_++) begin
++      @(negedge wc);
++      wvalid=0;
++      if(OOO) begin
++        // External reservations include uncommitted holes, unlike FIFO wused.
++        if(issued-received<DEPTH && rng%100<85) begin
++          pending[issued%DEPTH]=issued;active[issued%DEPTH]=1;issued++;
++        end
++        // Select either newest or a random pending slot; oldest holes eventually return.
++        for(int j=0;j<DEPTH;j++) begin
++          int k;
++          k=(int'(rng%DEPTH)+j)%DEPTH;
++          if(active[k] && !wvalid && ((rng>>11)%100<75)) begin
++            slot=AW'(k);wd=word_(pending[k],epoch);wvalid=1;
++          end
++        end
++      end else if(wr[0] && rng%100<80) begin
++        wd=word_(issued,epoch);slot='0;wvalid=1;issued++;
++      end
++    end
++  endtask
++  initial begin
++    for(int ep=1;ep<=13;ep++) begin
++      @(negedge wc); rst=1;wvalid=0;rready=0;
++      repeat(19) @(negedge wc);
++      epoch=ep;issued=0;received=0;written=0;
++      for(int j=0;j<DEPTH;j++) active[j]=0;
++      rst=0;
++      feed(2500+ep*13);
++      // Next epoch deliberately resets outstanding writes, holes, or stalled reads.
++    end
++    @(negedge wc);rst=1;wvalid=0;
++    if(comparisons<1000) $fatal(1,"insufficient activity");
++    $display("PASS afifo D%0d OOO%0d RWR%0d WT%0d RT%0d compared=%0d epochs=13",DEPTH,OOO,RWR,WT,RT,comparisons);
++    $finish;
++  end
++endmodule
+diff --git a/tests/test_afifo_bram.py b/tests/test_afifo_bram.py
+new file mode 100644
+index 00000000..783ca7be
+--- /dev/null
++++ b/tests/test_afifo_bram.py
+@@ -0,0 +1,20 @@
++"""Синхронный BRAM head: точные интерфейсы LUTRAM и независимый oracle."""
++from pathlib import Path
++import os
++import subprocess
++import pytest
++from opentpu import rtlsim
++
++ROOT=Path(__file__).resolve().parents[1]
++
++@pytest.mark.parametrize('depth',[4,16,256])
++@pytest.mark.parametrize('ooo,rwr',[(0,0),(0,1),(1,0),(1,1)])
++@pytest.mark.parametrize('wt,rt',[(2222,2500),(2500,2000)])
++def test_afifo_bram(depth,ooo,rwr,wt,rt):
++    rtlsim.VFLAGS=['--binary','--timing','-j','2','-O1','-CFLAGS','-O1',
++                  '-Wno-fatal','-Wno-WIDTHEXPAND','-Wno-WIDTHTRUNC']
++    exe=rtlsim.build('tb_afifo_bram',[ROOT/'rtl/shell/otpu_afifo.sv',ROOT/'tests/rtl/tb_afifo_bram.sv'],
++                     dict(DEPTH=depth,OOO=ooo,RWR=rwr,WT=wt,RT=rt))
++    r=rtlsim.run_sim([exe],timeout=60)
++    assert r.returncode==0 and 'PASS afifo' in r.stdout,r.stdout+r.stderr
++    print(r.stdout.splitlines()[0])
+

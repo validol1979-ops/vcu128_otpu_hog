@@ -1,0 +1,17 @@
+{
+  "name": "verilog-ethernet",
+  "upstream_url": "https://github.com/alexforencich/verilog-ethernet.git",
+  "commit": "77320a9471d19c7dd383914bc049e02d9f4f1ffb",
+  "copied_on": "2026-10-29",
+  "license_spdx": "MIT",
+  "files_sha256": {
+    "rtl/eth_mac_1g_fifo.v": "a5cf2d9e28a4dc0193634c4530f33bf5c5e8536741c3a0e5b78e3f74219ad868",
+    "rtl/eth_mac_1g.v": "caacd61ad484d96ff14991100009aa67f16aa66a85d9bd245ed2869926da652c",
+    "rtl/axis_gmii_rx.v": "70d8e8c8ebfd22b8b1ffed7c077864c1944217a3e844f79cd3807cc41cf449d7",
+    "rtl/axis_gmii_tx.v": "6803d245a1482269f234f84d00739a23ecdeb4ca06340570454ad78f98550229",
+    "rtl/lfsr.v": "5502c8203b0dfc7246c1a2de93e60c199ded3c1d7840b106350d714f72a9a079",
+    "syn/vivado/eth_mac_fifo.tcl": "7a72034182f9784931ceb7f3958efdf6f55551e2df73dff56daa520717c4f157"
+  },
+  "local_patches": [],
+  "physical_constraint_note": "eth_mac_fifo.tcl does not match bare eth_mac_1g_fifo; a scoped status synchronizer constraint is required before physical integration"
+}

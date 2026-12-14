@@ -5,9 +5,11 @@ set -euo pipefail
 
 sim_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_dir="$(cd -- "$sim_dir/../../.." && pwd)"
-venv="${OTPU_VENV:-$repo_dir/../external/rtl/opentpu/.venv}"   # из worktree: OTPU_VENV=<абсолютный путь>
-out_dir="$sim_dir/out"
+venv="${OTPU_VENV:-$repo_dir/.local/rtl}"   # из worktree: OTPU_VENV=<абсолютный путь>
+out_dir="${HBM_OUT_DIR:-$sim_dir/out}"
 mkdir -p -- "$out_dir"
+export HBM_OUT_DIR="$(realpath "$out_dir")"
+out_dir="$HBM_OUT_DIR"
 export PATH="$HOME/.local/bin:$PATH"
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONPATH="$sim_dir${PYTHONPATH:+:$PYTHONPATH}"

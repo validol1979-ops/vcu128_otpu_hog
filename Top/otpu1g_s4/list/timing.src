@@ -1,0 +1,5 @@
+Top/otpu1g_s4/timing/check-opt.tcl nosynth noimpl nosim
+Top/otpu1g_s4/timing/check-placed.tcl nosynth noimpl nosim
+Top/otpu1g_s4/timing/check-routed.tcl nosynth noimpl nosim
+Top/otpu1g_s4/timing/reset-group-reports.tcl nosynth noimpl nosim
+Top/otpu1g_s4/timing/timing.tcl nosynth noimpl nosim

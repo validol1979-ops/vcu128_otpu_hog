@@ -1,0 +1,140 @@
+\documentclass[a4paper,11pt]{article}
+\usepackage[margin=22mm,headheight=16pt]{geometry}
+\usepackage{fontspec,tikz,booktabs,fancyhdr,hyperref,fancyvrb}
+\setmainfont{DejaVu Sans}
+\setmonofont{DejaVu Sans Mono}[Scale=0.86]
+\definecolor{ink}{HTML}{112C43}
+\definecolor{sea}{HTML}{006B68}
+\definecolor{warn}{HTML}{963E16}
+\hypersetup{pdftitle={VCU128 S4 P2 | Первый запуск},colorlinks,urlcolor=sea}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\small\color{sea}\bfseries VCU128\quad / \quad openTPU}
+\fancyhead[R]{\small S4 P2\quad •\quad 1G RJ45}
+\fancyfoot[L]{\small main\_1g\qquad 14 декабря 2026}
+\fancyfoot[R]{\small\thepage\enspace / 4}
+\setlength{\parindent}{0pt}\setlength{\parskip}{7pt}
+\newcommand{\titleline}[2]{\pdfbookmark[1]{#2}{p#1}{\color{sea}\bfseries #1}\quad{\LARGE\bfseries #2}\par\medskip}
+\newcommand{\sub}[1]{\par\medskip{\large\bfseries\color{sea}#1}\par}
+\DefineVerbatimEnvironment{cmd}{Verbatim}{fontsize=\small,frame=leftline,framesep=3mm,rulecolor=\color{sea}}
+\begin{document}
+\color{ink}\raggedright
+\titleline{01}{Как работает чат на FPGA}
+Для первого запуска понадобятся VCU128 Rev 1.0 с питанием и охлаждением, кабель USB-JTAG, кабель RJ45 и компьютер с Linux. Используйте порт P2 напрямую или через общий коммутатор домашнего роутера.
+\begin{center}
+\begin{tikzpicture}[box/.style={draw=sea,rounded corners=3pt,fill=sea!5,minimum height=13mm,text width=58mm,align=center,font=\small},arr/.style={thick,>=stealth,sea}]
+\node[box] (pc) at (0,0) {Linux\\Токенизация и компилятор};
+\node[box] (net) at (8,0) {RJ45 и DP83867\\MAC и UDP, 125 МГц};
+\node[box] (core) at (0,-2.6) {Ядро S4, 200 МГц\\Слайсы 0–1 и 2–3};
+\node[box] (ctrl) at (8,-2.6) {Регистры управления\\и DMA};
+\node[box] (mem) at (0,-5.2) {8 контроллеров P2\\32 порта AXI3};
+\node[box] (hbm) at (8,-5.2) {HBM2, 8 ГиБ\\Интерфейс 400 МГц};
+\draw[arr,<->] (pc)--node[above,font=\scriptsize]{1G}(net);
+\draw[arr,<->] (net)--(ctrl);
+\draw[arr,->] (ctrl)--(core);
+\draw[arr,<->] (core)--(mem);
+\draw[arr,<->] (mem)--(hbm);
+\draw[arr,<->] (ctrl.south) -- ++(0,-0.6) -| ([xshift=1cm]mem.north);
+\end{tikzpicture}
+
+\small Рис. 1. Путь команд и данных при работе через Ethernet.
+\end{center}
+\sub{Где выполняется генерация}
+ПК готовит образ модели и передаёт его по Ethernet в память платы. В режиме greedy FPGA вычисляет следующий токен и продолжает генерацию. Клиент читает результат и выводит текст. Модель остаётся в HBM на время сеанса. USB-JTAG нужен для загрузки конфигурации.
+\sub{Какой образ выбрать}
+Для повторения замеров используйте проверенный на стенде ENDH. Для разработки соберите проект Hog. Порядок действий приведён на следующей странице. Подробности и диагностика есть в файле \texttt{HOG\_USAGE.md}.
+\par{\color{warn}\bfseries ENDH экспериментальный.} В домене HBM остались 35 нарушений setup. WNS −0,013 нс, TNS −0,186 нс, WHS +0,004 нс. На другой плате или при изменении температуры возможны ошибки.
+\newpage
+\titleline{02}{Исходники и конфигурация}
+\sub{1. Клонируйте ветку и проверьте клиент}
+Нужны Git, Bash, Python 3.13 с venv и pip, make, компилятор C и интернет. Команды выполняются в Bash. При работе с комплектом используйте команду клонирования из START\_HERE.md.
+\begin{cmd}
+url=https://github.com/validol1979-ops/vcu128_otpu_hog.git
+git clone -b main_1g --recurse-submodules "$url" vcu128_otpu_hog
+cd vcu128_otpu_hog
+./board setup
+./board test
+\end{cmd}
+Ожидаются 27 успешных тестов без пропусков. Для следующих шагов откройте второй терминал в корне клона и загрузите окружение Vivado 2024.2.2. Исправьте путь к своей установке.
+\begin{cmd}
+source /tools/Xilinx/Vivado/2024.2/settings64.sh
+\end{cmd}
+\sub{2А. Готовый файл ENDH}
+Скопируйте файл из комплекта в корень клона. Если сумма совпала, переходите к шагу 3 на следующей странице.
+\begin{cmd}
+sha256sum -c env/ENDH.sha256
+BIT="$PWD/otpu1g_s4_endh.bit"
+\end{cmd}
+\sub{2Б. Сборка из исходников}
+Установите поддержку Virtex UltraScale+ HBM и необходимых IP. Используйте чистый клон. Не меняйте файлы до завершения сборки.
+\begin{cmd}
+./Hog/Do CREATE otpu1g_s4
+./Hog/Do SYNTH -njobs 4 otpu1g_s4
+find Projects/otpu1g_s4 -iname '*timing*.rpt'
+\end{cmd}
+Проверьте такты и отчёт синтеза. Затем запустите полный цикл.
+\begin{cmd}
+./Hog/Do WORKFLOW -njobs 4 otpu1g_s4
+find bin Projects/otpu1g_s4 -name '*.bit'
+read -r -p 'Путь к проверенному файлу .bit  ' BIT
+\end{cmd}
+Проверьте итоговые setup, hold, pulse width, DRC и статус трассировки. При STOP прервите процедуру. Hog может остановиться до создания битстрима. Для ENDH использовался отдельный режим размещения.
+\newpage
+\titleline{03}{Плата и первый диалог}
+\sub{3. Загрузите конфигурацию в SRAM}
+Завершите другие сеансы на плате. Выберите кабель своей VCU128 по серийному номеру. Загрузка прерывает работу FPGA. После выключения питания конфигурацию потребуется загрузить заново.
+\begin{cmd}
+./scripts/program list
+read -r -p 'Серийный номер кабеля  ' SERIAL
+./scripts/program "$SERIAL" "$BIT"
+\end{cmd}
+Дождитесь строки \texttt{SRAM programmed}. Далее работайте в первом терминале, где установили клиент.
+\sub{4. Проверьте связь по UDP}
+Адрес платы 192.168.41.2, порт 20308, MTU 1500. Используйте доверенную локальную сеть. Если у ПК уже есть адрес в этой подсети, пропустите добавление адреса. Иначе проверьте, что адрес .10 свободен, и добавьте его к активному подключению NetworkManager без замены шлюза.
+\begin{cmd}
+ip -br addr
+read -r -p 'Проводной интерфейс  ' IFACE
+nmcli device modify "$IFACE" +ipv4.addresses 192.168.41.10/24
+ip route get 192.168.41.2
+./board info
+./board temp
+./board gemm
+\end{cmd}
+Маршрут идёт напрямую. Проверяйте связь через info, поскольку плата не отвечает на ping. Ожидаются S4, hash f83fc219, 200000 кГц, две успешные калибровки и четыре результата \texttt{card==ISA True}.
+\sub{5. Запустите Qwen3.5}
+\begin{cmd}
+./board download 2b
+./board chat 2b
+\end{cmd}
+При первом запуске дождитесь подготовки весов и загрузки в HBM. Введите вопрос. Команда \texttt{/reset} очищает диалог, \texttt{/continue} продолжает ответ, \texttt{/exit} завершает сеанс. Для 9B замените 2b на 9b в обеих командах. Объём загрузки вырастет с 4,6 до 19,3 ГБ.
+\newpage
+\titleline{04}{Сравнение с версией 40G}
+\sub{Генерация текста, токенов в секунду}
+Две реализации S4 работают на 200 МГц. Колонки 40G и 1G показывают скорость выдачи на ПК. Последняя колонка получена по счётчику FPGA для ENDH. Время загрузки весов исключено.
+\renewcommand{\arraystretch}{1.4}
+\begin{center}\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+Модель & 40G & 1G & Прирост & Токенов 1G & Ядро 1G\\\midrule
+Qwen3.5-2B & 66,3 & 73,98 & +11,6\% & 16 & 99,3\\
+Qwen3.5-4B & 33,1 & 49,45 & +49,4\% & 128 & 50,4\\
+Qwen3.5-9B & 17,84 & 20,93 & +17,3\% & 16 & 22,4\\
+Gemma-4-E4B-it & 16,0 & 18,15 & +13,4\% & 8 & 22,7\\\bottomrule
+\end{tabular*}
+\end{center}
+У Qwen формат весов FP4, у Gemma INT8. Голова во всех строках INT8. По одному запросу на модель, выбор токена greedy. На коротких ответах сильнее сказываются задержки клиента. Все четыре ответа 1G совпали с выводом ISA по байтам UTF-8.
+\sub{GEMM INT8, N = K = 2048}
+\begin{center}\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrr@{}}
+\toprule
+M & 40G, GOPS & 1G, GOPS & Прирост & Такты 1G\\\midrule
+1 & 142,5 & 276,7 & +94,2\% & 6\,063\\
+4 & 319,0 & 467,0 & +46,4\% & 14\,369\\
+8 & 331,9 & 488,2 & +47,1\% & 27\,492\\
+16 & 338,0 & 499,5 & +47,8\% & 53\,740\\\bottomrule
+\end{tabular*}
+\end{center}
+Время ядра определено по минимуму тактов из трёх повторов. Результат последнего повтора для каждой формы совпал с ISA побитно.
+\sub{Как интерпретировать результаты}
+Сравниваются проекты целиком. Изменились доступ к HBM и клиентское ПО. Измерения не позволяют выделить вклад перехода с 40G на 1G. Для повторения используйте \texttt{./board ask 9b} и \texttt{./board gemm} по очереди после закрытия чата.
+\par Источники — \href{https://github.com/validol1979-ops/vcu128_otpu_hog/blob/23f10fe1847b29b80dbaa93ca35c26a8660788cc/vcu128_otpu/doc/journal.md}{журнал 40G} и каталог \texttt{vcu128\_otpu/doc/evidence/} в ветке 1G. Идентификатор образа ENDH — \texttt{a36c346}.
+\end{document}

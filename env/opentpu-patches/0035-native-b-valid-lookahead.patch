@@ -1,0 +1,29 @@
+diff --git a/rtl/mem/otpu_native_dram.sv b/rtl/mem/otpu_native_dram.sv
+index f5a3895..0374219 100644
+--- a/rtl/mem/otpu_native_dram.sv
++++ b/rtl/mem/otpu_native_dram.sv
+@@ -509,7 +509,23 @@ module otpu_native_dram #(
+     end
+ 
+   // ------------------------------------------------------------------ merge
+-  wire b_out = (bt_n != 0) && (rb_n[0] != 0) && (rb_n[1] != 0);
++  // The next merge needs its order tag and one beat from each channel. A push leaves its
++  // queue nonempty. Without a push, one entry remains only when the current merge holds it.
++  logic b_out;
++  logic [1:0] rb_nonempty_n;
++  for (genvar c = 0; c < 2; c++) begin : g_rb_nonempty
++    assign rb_nonempty_n[c] = (n_rvalid[c] && tgh[c].k == K_B) ||
++                              ((rb_n[c] >> 1) != 0) || (rb_n[c][0] && !b_out);
++  end
++  wire bt_nonempty_n = (b_take && !b_we) || ((bt_n >> 1) != 0) || (bt_n[0] && !b_out);
++  always_ff @(posedge clk)
++    if (rst) b_out <= 1'b0;
++    else b_out <= bt_nonempty_n && (&rb_nonempty_n);
++`ifndef SYNTHESIS
++  always @(posedge clk)
++    if (!rst && b_out !== ((bt_n != 0) && (rb_n[0] != 0) && (rb_n[1] != 0)))
++      $fatal(1, "otpu_native_dram: merge valid disagrees with queued tags and beats");
++`endif
+   // the oldest A read, registered (the order FIFO's LUT RAM read stays out of the run-beat and
+   // word select into a_rdata): after a pop the next entry (written at least a cycle before), or
+   // the entry pushed into an empty queue

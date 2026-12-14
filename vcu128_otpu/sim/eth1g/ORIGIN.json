@@ -1,0 +1,17 @@
+{
+  "test_derived_from": "verilog-ethernet/tb/eth_mac_1g_fifo/test_eth_mac_1g_fifo.py",
+  "upstream_commit": "77320a9471d19c7dd383914bc049e02d9f4f1ffb",
+  "upstream_test_sha256": "d83cd0a960455df048cb209e0182b5ed8fa2d9eda1e6c1d57fc00d8e3e5c5572",
+  "RTL_unmodified": true,
+  "test_changes": [
+    "AXIS8 and256",
+    "logic156.25MHz and125MHz with PHY125MHz",
+    "GMII only",
+    "Jumbo through9014B, boundary lengths, nonperiodic payload and unique per-frame sequence",
+    "AXIS source/sink pauses",
+    "additional CRC-drop and partial-frame reset cases",
+    "Explicit overflow/drop test instead of impossible lossless AXIS8 RX oversubscription",
+    "Bounded receive waits",
+    "Bind all advanced cocotb tests into module globals for1.9 discovery"
+  ]
+}

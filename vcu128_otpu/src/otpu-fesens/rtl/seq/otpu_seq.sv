@@ -81,7 +81,8 @@ module otpu_seq
   localparam int RW = $clog2(NROW);
   initial if (D % 32 != 0) $fatal(1, "otpu_seq: D must be a multiple of 32");
   logic [D*8-1:0] irow;           // the RAM output: the row holding fa
-  logic [255:0]   ir;             // the instruction at pc
+  (* max_fanout = 32 *) logic [255:0]   ir;             // the instruction at pc
+  logic [31:0]    ir_skip;        // iw[1] + 1, captured beside ir; modulo 2^32
   logic           ir_v;           // ir is valid (0 only in the first cycle after reset)
   logic [31:0]    fa, fa_d;       // the pc R moves to next; its next value
   logic [31:0]    fa_n;           // fa's next value when it moves (the RAM address)
@@ -366,10 +367,10 @@ module otpu_seq
   endfunction
 
   // window
-  logic [WIN-1:0]  sv;                       // slot valid (dispatched, not completed)
+  (* max_fanout = 32 *) logic [WIN-1:0]  sv;                       // slot valid (dispatched, not completed)
   logic [WIN-1:0]  older [WIN];              // older[i][j]: slot j was dispatched before slot i
   logic [NUNITS-1:0] soh [WIN];              // the slot's unit, one-hot
-  logic [WIN-1:0]  sstarted, sready;
+  (* max_fanout = 32 *) logic [WIN-1:0]  sstarted, sready;
   logic [WIN-1:0]  sdep [WIN];               // sdep[i][j]: slot i waits for slot j
   logic [WIN-1:0]  sdepd [WIN];              // the DRAM part of sdep (MXU stream start)
   logic [WIN-1:0]  srel;                     // MXU: released
@@ -393,6 +394,7 @@ module otpu_seq
     if (rst) ir_v <= 1'b0;
     else if (ld) begin
       ir <= irow[256 * (fa % IPR) +: 256];
+      ir_skip <= irow[256 * (fa % IPR) + 32 +: 32] + 32'd1;
       ir_v <= 1'b1;
     end
   end
@@ -706,7 +708,7 @@ module otpu_seq
     lp_a = rv(ra);
     lp_z = (lp_a ^ iw[2]) == ((lp_a | iw[2]) << 1);
     if (rst) fa_n = '0;
-    else if (ir_v && op == OP_LOOP && !lp) fa_n = lp_z ? pc + 1 + iw[1] : pc + 1;
+    else if (ir_v && op == OP_LOOP && !lp) fa_n = lp_z ? pc + ir_skip : pc + 1;
     else fa_n = succ;
     fe = rst || (ir_v && op == OP_LOOP && !lp && !stopping && !halted && !rl_wait) || ld;
     fa_d = fe ? fa_n : fa;

@@ -1,0 +1,297 @@
+diff --git a/docs/uram_fifo.md b/docs/uram_fifo.md
+new file mode 100644
+index 00000000..c91ad381
+--- /dev/null
++++ b/docs/uram_fifo.md
+@@ -0,0 +1,48 @@
++# Синхронные weight/scale FIFO в UltraRAM
++
++03.11.2026. Опция `otpu_mxu.FIFO_URAM=1`, передаваемая через
++`otpu_slice.MXU_FIFO_URAM` и `otpu_board.MXU_FIFO_URAM`, выбирает
++`otpu_ram_1r1w.STYLE="ultra"` у **обоих** weight/scale contexts.
++По умолчанию опции равны0: прежние BRAM-ветви и число тактов сохраняются.
++Новые опции экспериментальные; top проекта/Hog их автоматически не включает.
++
++Общий RAM helper выделяет физическую глубину `ceil(N/4096)*4096`, ширина
++раскладывается синтезатором на72-битные URAM288. Логическая глубина FIFO,
++адреса, credits, форматы весов/активаций/арифметика не меняются. Массив
++single-clock, без сброса содержимого, `ram_style="ultra", cascade_height=1`.
++Чтение синхронное, с enable и удержанием `rd`; read latency1, как у прежней
++BRAM. Отдельный второй выходной такт не добавлен. Проверить фактические
++OREG/IREG примитива и распределение дополнительного FF по OOC отчётам;
++поведенческая симуляция сама inference не подтверждает.
++
++Иерархия primary: `u_mxu/u_fs0/g_ultra/mem`, `u_fs1/g_ultra/mem`,
++`g_fd[k].u_fd/g_ultra/mem`. Второй контекст:
++`u_mxu/g_p2_feed.feed/u_weights/g_ultra/mem`, `u_scales/g_ultra/mem`.
++TMEM не входит в эти выборки: его96URAM/слайс сохраняют отдельный pblock.
++Primary weights разделены на4 массива288/252/252/232бит: их нельзя считать
++как один1024-битный массив из-за разных адресов/enable. До оптимизации
++это16URAM; scales96+64 требуют3. Второй weight FIFO1024 требует15,
++scales160 —3; constant bits могут убрать часть последней группы.
++Физические неиспользуемые4096−N строки не дают новых credits.
++
++`otpu_afifo`, async CDC и `otpu_mem_return` не изменены. Возвраты native,
++A-return/DMA gather имеют прежний read contract и не переводятся в URAM
++одним атрибутом. Для URAM им требуется отдельная архитектурная переработка.
++Значения `ZERO` задают только начальные значения **симуляции**; аппаратная
++URAM после сброса должна читаться только после действительной записи.
++
++Проверки: `tests/test_ram_ultra.py` сравнивает read-first oracle, block и
++ultra при random WE/RE, коллизиях и остановках CE на8 геометриях.
++`tests/test_mxu_p2.py` прогоняется при `OTPU_TEST_URAM=0/1`, с P2=0/1,
++смешанными форматами, переполнениями колец и большими матрицами.
++Полный native/slice/kernel/board и OOC gate находятся в проектном evidence
++`s4_wide_ooc_20261103`; исходные SHA и результаты фиксируются там.
++
++OOC **не выполнялся — отменён пользователем03.11.2026**. Inference URAM,
++физические OREG/колонки, площадь и timing остаются непроверенными.
++До фиксации кандидата завершены: RAM8, CPU126, async FIFO24, существующие
++вычислительные RTL44, pristine ideal44, ideal BRAM88 и URAM88 pytest;
++во всех завершённых pytest0 skipped. Ideal59 legacy records совпали с
++pristine,118 BRAM/URAM records совпали по данным/трассам/тактовым счётчикам.
++Native pristine32 records также совпали с P2off. Остальные timeboxed
++project gates и точный итог фиксируются в проектном `tests_status.json`.
+diff --git a/rtl/mxu/otpu_mxu.sv b/rtl/mxu/otpu_mxu.sv
+index 1ab943f8..852222ad 100644
+--- a/rtl/mxu/otpu_mxu.sv
++++ b/rtl/mxu/otpu_mxu.sv
+@@ -55,6 +55,7 @@ module otpu_mxu
+   parameter int CL    = 16,      // products per cascade chain (at most D/8)
+   parameter int E     = 0,       // epilogue lanes (0: MCOLS / 2, at least 1; more than MCOLS: MCOLS)
+   parameter bit P2    = 1'b0, // experimental two-root M1 feed; ISA geometry stays MCOLS4
++  parameter bit FIFO_URAM = 1'b0, // both synchronous weight/scale contexts; never CDC
+   parameter int SID   = 0
+ ) (
+   input  logic                  clk,
+@@ -137,7 +138,7 @@ module otpu_mxu
+   logic [95:0] p2_sr0;
+   logic [63:0] p2_sr1;
+   if (P2) begin : g_p2_feed
+-    otpu_mxu_p2_feed #(.D(D), .DEPTH(DEPTH)) feed (
++    otpu_mxu_p2_feed #(.D(D), .DEPTH(DEPTH), .FIFO_URAM(FIFO_URAM)) feed (
+       .clk, .rst, .start(start && use_p2), .cmd,
+       .pop(pop && p2_mode), .ready(p2_ready), .w0(p2_w0), .sr0(p2_sr0), .sr1(p2_sr1),
+       .a_req(a2_req), .a_addr(a2_addr), .a_gnt(a2_gnt), .a_rvalid(a2_rvalid), .a_rdata(a2_rdata),
+@@ -588,9 +589,9 @@ module otpu_mxu
+     end
+   logic [95:0] sr0;                          // the S0 scale entry: {Sw, low block}, high block
+   logic [63:0] sr1;
+-  otpu_ram_1r1w #(.W(96), .N(DEPTH), .STYLE("block")) u_fs0 (
++  otpu_ram_1r1w #(.W(96), .N(DEPTH), .STYLE(FIFO_URAM ? "ultra" : "block")) u_fs0 (
+     .clk, .we(r_we0), .wa(s_tail), .wd(r_wd0), .re(1'b1), .ra(s_rd), .rd(sr0));
+-  otpu_ram_1r1w #(.W(64), .N(DEPTH), .STYLE("block")) u_fs1 (
++  otpu_ram_1r1w #(.W(64), .N(DEPTH), .STYLE(FIFO_URAM ? "ultra" : "block")) u_fs1 (
+     .clk, .we(r_we1), .wa(s_tail), .wd(r_wd1), .re(1'b1), .ra(s_rd), .rd(sr1));
+ 
+   // ================================================================== compute pipeline
+@@ -652,7 +653,7 @@ module otpu_mxu
+     localparam int LO = fg_lo(g);
+     localparam int W = ((g == FG - 1) ? FW : fg_lo(g + 1)) - LO;
+     (* keep_hierarchy = "yes" *)
+-    otpu_ram_1r1w #(.W(W), .N(DEPTH), .STYLE("block")) u_fd (
++    otpu_ram_1r1w #(.W(W), .N(DEPTH), .STYLE(FIFO_URAM ? "ultra" : "block")) u_fd (
+       .clk, .we(b_rvalid), .wa(f_tl[g]), .wd(b_rdata[LO +: W]), .re(1'b1), .ra(f_rdl[g]),
+       .rd(w0[LO +: W]));
+   end
+@@ -1775,7 +1776,7 @@ endmodule
+ // to the common consumer, not to this independently backpressured issuer.
+ module otpu_mxu_p2_feed
+   import otpu_pkg::*;
+-#(parameter int D = 128, DEPTH = 1024) (
++#(parameter int D = 128, DEPTH = 1024, parameter bit FIFO_URAM = 1'b0) (
+   input logic clk, rst, start,
+   input cmd_t cmd,
+   input logic pop,
+@@ -1820,9 +1821,9 @@ module otpu_mxu_p2_feed
+       sd[159:96] = {32'd0, a_rdata[(tag.off+4)*8 +: 32]};
+     end else sd[7:0] = a_rdata[tag.off*8 +: 8];
+   end
+-  otpu_ram_1r1w #(.W(D*8), .N(DEPTH), .STYLE("block")) u_weights (
++  otpu_ram_1r1w #(.W(D*8), .N(DEPTH), .STYLE(FIFO_URAM ? "ultra" : "block")) u_weights (
+     .clk, .we(b_rvalid && !rst), .wa(ft), .wd(b_rdata), .re(1'b1), .ra(fh), .rd(w0));
+-  otpu_ram_1r1w #(.W(160), .N(DEPTH), .STYLE("block")) u_scales (
++  otpu_ram_1r1w #(.W(160), .N(DEPTH), .STYLE(FIFO_URAM ? "ultra" : "block")) u_scales (
+     .clk, .we(scpl && !rst), .wa(st), .wd(sd), .re(1'b1), .ra(sh), .rd(sq));
+   assign sr0 = sq[95:0];
+   assign sr1 = sq[159:96];
+diff --git a/rtl/shell/otpu_board.sv b/rtl/shell/otpu_board.sv
+index cc326496..15462c2f 100644
+--- a/rtl/shell/otpu_board.sv
++++ b/rtl/shell/otpu_board.sv
+@@ -58,6 +58,7 @@ module otpu_board #(
+   parameter int PQ_WIN      = 1024,    // cycles per P/Q counter window
+   parameter bit HAS_I2C     = 1'b1,    // the I2C pins are wired (CAPS bit2)
+   parameter bit MXU_P2 = 1'b0,    // two native read contexts per channel; external wide fabric required
++  parameter bit MXU_FIFO_URAM = 1'b0, // opt-in sync FIFO storage, same cycles
+   parameter bit CHASH       = 1'b1,    // hashed channel interleave (otpu_native_dram; CAPS bit7)
+   parameter bit DSTEP       = 1'b1,    // the DMA's DSTEP datapath (CAPS bit6; 0 leaves it out)
+   parameter bit HOSTCAL     = 1'b0,    // the host calibrates the DDR3 controllers (CAPS bit27: LiteDRAM)
+@@ -318,7 +319,7 @@ module otpu_board #(
+   otpu_slice #(.SID(0), .S(S), .D(D), .MCOLS(MCOLS), .ACT_BLOCKS(ACT_BLOCKS), .ACT_ROWS(ACT_ROWS),
+                .TMEM_WORDS(TMEM_WORDS), .IMEM_WORDS(IMEM_WORDS), .FIFO_DEPTH(FIFO_DEPTH),
+                .LANES(LANES), .WIN(WIN), .RPB(RPB), .WPB(WPB), .MXU_IMPL(MXU_IMPL),
+-               .MXU_CL(MXU_CL), .MXU_E(MXU_E), .MXU_P2(MXU_P2), .VPU_CL(VPU_CL), .ULANES(ULANES), .PQ_WIN(PQ_WIN),
++               .MXU_CL(MXU_CL), .MXU_E(MXU_E), .MXU_P2(MXU_P2), .MXU_FIFO_URAM(MXU_FIFO_URAM), .VPU_CL(VPU_CL), .ULANES(ULANES), .PQ_WIN(PQ_WIN),
+                .SEQ_WC(SEQ_WC), .HAS_DSTEP(DSTEP), .TMEM_IMPL(TMEM_IMPL), .TMEM_RQ(TMEM_RQ),
+                .TMEM_NSB(TMEM_NSB), .TMEM_SBP(TMEM_SBP), .TMEM_SBH(TMEM_SBH), .TMEM_RPL(TMEM_RPL), .TMEM_TDP(TMEM_TDP),
+                .TMEM_GST(TMEM_GST), .TMEM_PMP(TMEM_PMP), .TMEM_PRK(TMEM_PRK), .TMEM_SDM(TMEM_SDM)) u_slice (
+@@ -424,7 +425,7 @@ module otpu_board #(
+     otpu_slice #(.SID(s), .S(S), .D(D), .MCOLS(MCOLS), .ACT_BLOCKS(ACT_BLOCKS),
+                  .ACT_ROWS(ACT_ROWS), .TMEM_WORDS(TMEM_WORDS), .IMEM_WORDS(IMEM_WORDS),
+                  .FIFO_DEPTH(FIFO_DEPTH), .LANES(LANES), .WIN(WIN), .RPB(RPB), .WPB(WPB),
+-                 .MXU_IMPL(MXU_IMPL), .MXU_CL(MXU_CL), .MXU_E(MXU_E), .MXU_P2(MXU_P2), .VPU_CL(VPU_CL),
++                 .MXU_IMPL(MXU_IMPL), .MXU_CL(MXU_CL), .MXU_E(MXU_E), .MXU_P2(MXU_P2), .MXU_FIFO_URAM(MXU_FIFO_URAM), .VPU_CL(VPU_CL),
+                  .ULANES(ULANES), .PQ_WIN(PQ_WIN), .SEQ_WC(SEQ_WC), .HAS_DSTEP(DSTEP),
+                  .TMEM_IMPL(TMEM_IMPL), .TMEM_RQ(TMEM_RQ),
+                  .TMEM_NSB(TMEM_NSB), .TMEM_SBP(TMEM_SBP), .TMEM_SBH(TMEM_SBH), .TMEM_RPL(TMEM_RPL), .TMEM_TDP(TMEM_TDP),
+diff --git a/rtl/tech/generic/otpu_tech_ram.sv b/rtl/tech/generic/otpu_tech_ram.sv
+index ce55c694..4cc7dd2a 100644
+--- a/rtl/tech/generic/otpu_tech_ram.sv
++++ b/rtl/tech/generic/otpu_tech_ram.sv
+@@ -43,6 +43,19 @@ module otpu_ram_1r1w #(
+     end
+ `ifndef SYNTHESIS
+     initial if (ZERO) for (int i = 0; i < N; i++) mem[i] = '0;
++`endif
++  end else if (STYLE == "ultra") begin : g_ultra
++    // A single physical clock, registered read, logical addresses unchanged.
++    // Padding only reserves physical rows; it does not increase FIFO credits.
++    localparam int PN = ((N + 4095) / 4096) * 4096;
++    localparam int PA = $clog2(PN);
++    (* ram_style = "ultra", cascade_height = 1 *) logic [W-1:0] mem [PN];
++    always_ff @(posedge clk) begin
++      if (re) rd <= mem[PA'(ra)];
++      if (we) mem[PA'(wa)] <= wd;
++    end
++`ifndef SYNTHESIS
++    initial if (ZERO) for (int i = 0; i < PN; i++) mem[i] = '0;
+ `endif
+   end else begin : g_bram
+     (* ram_style = "block" *) logic [W-1:0] mem [N];
+diff --git a/rtl/top/otpu_slice.sv b/rtl/top/otpu_slice.sv
+index b5aab7ad..61727f54 100644
+--- a/rtl/top/otpu_slice.sv
++++ b/rtl/top/otpu_slice.sv
+@@ -49,6 +49,7 @@ module otpu_slice
+   parameter int MXU_IMPL   = 2,       // MXU dot product: 2 systolic, the only one (docs/mxu_systolic.md)
+   parameter int MXU_CL     = 16,      // cascade chain length
+   parameter bit MXU_P2     = 1'b0, // experimental second ordered A/B feed (wide native board)
++  parameter bit MXU_FIFO_URAM = 1'b0, // synchronous first+second weight/scale FIFOs
+   parameter int MXU_E      = 0,       // MXU epilogue lanes (0: MCOLS / 2; otpu_mxu E)
+   parameter int QUANT_XD   = 1024,    // quantizer row buffer chunks (0: two passes over TMEM; otpu_quant XD)
+   parameter int VPU_CL     = (LANES >= 8) ? LANES / 4 : 1,  // VPU lanes with the composite functions
+@@ -504,7 +505,7 @@ module otpu_slice
+     .ss_y_v, .ss_y_d, .ss_o_v, .ss_o_d);
+ 
+   otpu_mxu #(.D(D), .MCOLS(MCOLS), .ROWS(ACT_ROWS), .DEPTH(FIFO_DEPTH), .LANES(ULANES), .IMPL(MXU_IMPL),
+-             .CL(MXU_CL), .E(MXU_E), .P2(MXU_P2), .SID(SID)) u_mxu (
++             .CL(MXU_CL), .E(MXU_E), .P2(MXU_P2), .FIFO_URAM(MXU_FIFO_URAM), .SID(SID)) u_mxu (
+     .clk, .rst(rst_mxu), .start(ustart[U_MXU]), .go(urel), .cmd(ucmd[U_MXU]), .rdy(r_mxu), .done(d_mxu),
+     .computing(mxu_pop), .pf_level(mxu_level), .pf_starve(mxu_starve), .pf_block(mxu_block),
+     .pf_u(mxu_u), .pf_uv(mxu_uv),
+diff --git a/tests/rtl/tb_mxu_p2.sv b/tests/rtl/tb_mxu_p2.sv
+index 8a29d31c..e7b04948 100644
+--- a/tests/rtl/tb_mxu_p2.sv
++++ b/tests/rtl/tb_mxu_p2.sv
+@@ -4,6 +4,7 @@
+ module tb_mxu_p2;
+   import otpu_pkg::*;
+   parameter bit P2 = 1;
++  parameter bit URAM = 0;
+   parameter int DEPTH = 256;
+   localparam int D = 128, C = 4, L = 8, AB = 256, TW = 65536;
+   logic clk = 0, rst = 1, start = 0, go = 0;
+@@ -50,7 +51,7 @@ module tb_mxu_p2;
+       if (t_wen[l]) trace_hash = mix(trace_hash,{t_waddr[l],t_wdata[l]});
+     end
+   end
+-  otpu_mxu #(.D(D), .MCOLS(C), .ROWS(C), .DEPTH(DEPTH), .LANES(L), .P2(P2)) dut (
++  otpu_mxu #(.D(D), .MCOLS(C), .ROWS(C), .DEPTH(DEPTH), .LANES(L), .P2(P2), .FIFO_URAM(URAM)) dut (
+     .clk, .rst, .start, .go, .cmd, .rdy, .done, .computing,
+     .pf_level(), .pf_starve(), .pf_block(), .pf_u(), .pf_uv(),
+     .act_blk, .act_blk2, .act_hi, .act_grp, .act_ren, .act_data, .act_scale,
+diff --git a/tests/rtl/tb_ram_ultra.sv b/tests/rtl/tb_ram_ultra.sv
+new file mode 100644
+index 00000000..e1e5fc72
+--- /dev/null
++++ b/tests/rtl/tb_ram_ultra.sv
+@@ -0,0 +1,29 @@
++`timescale 1ns/1ps
++module tb_ram_ultra;
++  parameter int W=160,N=1024;
++  localparam int A=$clog2(N);
++  logic clk=0,we=0,re=0;
++  always #2.5 clk=~clk;
++  logic [A-1:0] wa,ra;
++  logic [W-1:0] wd,qb,qu,want='0;
++  logic [W-1:0] oracle[N];
++  otpu_ram_1r1w #(.W(W),.N(N),.STYLE("block")) b(.clk,.we,.wa,.wd,.re,.ra,.rd(qb));
++  otpu_ram_1r1w #(.W(W),.N(N),.STYLE("ultra")) u(.clk,.we,.wa,.wd,.re,.ra,.rd(qu));
++  initial begin
++    for(int a=0;a<N;a++)oracle[a]='0;
++    // Read-first same-address, CE holds, non-zero logical address wrap and full fill.
++    for(int t=0;t<N+6000;t++)begin
++      @(negedge clk);
++      we=(t<N)||((t%4)!=0);re=(t%3)!=0;
++      wa=A'(t<N ? t : $urandom);ra=(t%7==0)?wa:A'($urandom);
++      for(int k=0;k<W;k+=8)wd[k+:8]=8'($urandom);
++      if(re)want=oracle[ra];
++      @(posedge clk);
++      if(we)oracle[wa]=wd;
++      #0.1;
++      if(qb!==want||qu!==want)$fatal(1,"RAM mismatch t=%0d W=%0d N=%0d",t,W,N);
++    end
++    $display("PASS URAM block/oracle W=%0d N=%0d cycles=%0d",W,N,N+6000);
++    $finish;
++  end
++endmodule
+diff --git a/tests/test_mxu_p2.py b/tests/test_mxu_p2.py
+index 68f85250..3e3b5864 100644
+--- a/tests/test_mxu_p2.py
++++ b/tests/test_mxu_p2.py
+@@ -38,13 +38,13 @@ def p2_exe(request, tmp_path_factory):
+         sources[3] = Path(os.environ['P2_REFERENCE'])
+         tb = tmp_path_factory.mktemp('reference') / 'tb_mxu_p2.sv'
+         text = sources[-1].read_text()
+-        text = text.replace(', .P2(P2)', '')
++        text = text.replace(', .P2(P2)', '').replace(', .FIFO_URAM(URAM)', '')
+         text = re.sub(r'    \.a2_req.*?\.b2_rdata\(bd\[1\]\),\n', '', text, flags=re.S)
+         text = text.replace('dut.p2_mode', "1'b0")
+         text = text.replace('  always_comb begin', "  assign ar[1]=0; assign aa[1]=0; assign br[1]=0; assign ba[1]=0;\n  always_comb begin", 1)
+         tb.write_text(text)
+         sources[-1] = tb
+-    return p2, rtlsim.build("tb_mxu_p2", sources, {"P2": p2})
++    return p2, rtlsim.build("tb_mxu_p2", sources, {"P2": p2, "URAM": int(os.getenv("OTPU_TEST_URAM","0"))})
+ 
+ 
+ def _hex(path, words, width=8):
+@@ -143,7 +143,7 @@ def exercise(exe, tmp_path, *, n=17, kb=3, fmt="fp4", m=1, k0=0,
+         assert line['b1']-prev['b1'] == expected_b1
+         rows = (c.w[5] >> 16) & 255
+         assert line['writes']-prev['writes'] == n*rows + (rows if c.flags & I.F_RMAX else 0)
+-    record=dict(n=n,k=kb*D,fmt=fmt,m=m,k0=k0,flags=flags,lat=lat,stall=stall,p2=p2,
++    record=dict(uram=int(os.getenv("OTPU_TEST_URAM","0")),n=n,k=kb*D,fmt=fmt,m=m,k0=k0,flags=flags,lat=lat,stall=stall,p2=p2,
+                 results=lines,words_checked=TW,
+                 boundary_trace=re.search(r'TRACE hash=(\w+) cycles=(\d+)',stdout).groups(),mixed=mixed,corners=corners,mixed_formats=mixed_formats,
+                 input_sha256=hashlib.sha256(dram.tobytes()+initial_tmem.tobytes()+
+diff --git a/tests/test_ram_ultra.py b/tests/test_ram_ultra.py
+new file mode 100644
+index 00000000..c9516498
+--- /dev/null
++++ b/tests/test_ram_ultra.py
+@@ -0,0 +1,13 @@
++"""Single-clock URAM payload: registered latency1, read-first and enable oracle."""
++from pathlib import Path
++import os
++import pytest
++from opentpu import rtlsim
++ROOT=Path(__file__).resolve().parents[1]
++@pytest.mark.parametrize('w,n',[(64,1024),(96,1024),(160,1024),(232,1024),(252,1024),(288,1024),(1024,1024),(256,128)])
++def test_ram_ultra(w,n):
++    rtlsim.VFLAGS=['--binary','--timing','-j',os.getenv('P2_BUILD_JOBS','2'),'-O1','-CFLAGS','-O1','-Wno-fatal']
++    exe=rtlsim.build('tb_ram_ultra',[ROOT/'rtl/tech/generic/otpu_tech_ram.sv',ROOT/'tests/rtl/tb_ram_ultra.sv'],dict(W=w,N=n))
++    r=rtlsim.run_sim([exe],timeout=60)
++    assert r.returncode==0 and 'PASS URAM' in r.stdout,r.stdout+r.stderr
++    print(r.stdout.splitlines()[0])
+

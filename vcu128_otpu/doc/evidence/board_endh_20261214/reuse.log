@@ -1,0 +1,15 @@
+stock-1 [TTFT 4.36s; prefill 43 tokens, 9.87 (device 28.5) tok/s; decode 96 tokens, 21.78 (device 22.1) tok/s, 9.05 Mcycles/token at 200 MHz; context 138/2048, stopped at max_new] max_new 'Я запомнил код **7351**.\n\nТеперь'
+stock-2 [TTFT 9.10s; prefill 125 tokens (reused 39), 13.74 (device 28.5) tok/s; decode 4 tokens, 11.91 (device 21.1) tok/s, 9.49 Mcycles/token at 200 MHz; context 168/2048] eos '7351'
+reuse-1 [TTFT 3.88s; prefill 43 tokens, 11.09 (device 28.5) tok/s; decode 96 tokens, 21.98 (device 22.2) tok/s, 9.01 Mcycles/token at 200 MHz; context 138/2048, stopped at max_new] max_new 'Я запомнил код **7351**.\n\nТеперь'
+reuse-2 [TTFT 2.16s; prefill 30 tokens (reused 138), 13.88 (device 28.5) tok/s; decode 4 tokens, 17.82 (device 23.2) tok/s, 8.60 Mcycles/token at 200 MHz; context 172/2048] eos '7351'
+reuse-3 [TTFT 2.07s; prefill 29 tokens (reused 172), 14.04 (device 28.5) tok/s; decode 1 tokens, n/a tok/s, 7.01 Mcycles/token at 200 MHz; context 202/2048] eos '1'
+stock second same True
+full-2 [TTFT 12.45s; prefill 168 tokens, 13.50 (device 28.5) tok/s; decode 4 tokens, 16.84 (device 23.6) tok/s, 8.48 Mcycles/token at 200 MHz; context 172/2048] eos '7351'
+full-2 equal tokens True
+full-3 [TTFT 14.90s; prefill 201 tokens, 13.49 (device 28.5) tok/s; decode 1 tokens, n/a tok/s, 7.01 Mcycles/token at 200 MHz; context 202/2048] eos '1'
+full-3 equal tokens True
+short [TTFT 3.59s; prefill 43 tokens, 11.99 (device 28.5) tok/s; decode 8 tokens, 19.35 (device 22.9) tok/s, 8.74 Mcycles/token at 200 MHz; context 50/2048, stopped at max_new] max_new 'Я запомнил код **735'
+continue [TTFT n/a; prefill 0 tokens, n/a tok/s; decode 8 tokens, 22.14 (device 22.8) tok/s, 8.77 Mcycles/token at 200 MHz; context 58/2048, stopped at max_new] max_new 'Я запомнил код **7351**.\n\nТеперь'
+after-continue [TTFT 2.15s; prefill 30 tokens (reused 58), 13.94 (device 28.5) tok/s; decode 4 tokens, 16.94 (device 23.4) tok/s, 8.53 Mcycles/token at 200 MHz; context 92/2048] eos '7351'
+reset [TTFT 2.48s; prefill 26 tokens, 10.47 (device 28.5) tok/s; decode 1 tokens, n/a tok/s, 7.01 Mcycles/token at 200 MHz; context 27/2048] eos '4'
+PASS
