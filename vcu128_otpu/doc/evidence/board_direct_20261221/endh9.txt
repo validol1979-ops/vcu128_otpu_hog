@@ -1,0 +1,3 @@
+weights: fp4, head int8
+config: S=4 D=128 MCOLS=4 LANES=8 ACT_BLOCKS=128 ACT_ROWS=4 PAIR+DSTEP+STREAM, DRAM 2048 MiB, hash f83fc219
+[TTFT 1.86s; prefill 17 tokens, 9.13 (device 28.5) tok/s; decode 46 tokens, 26.92 (device 27.5) tok/s, 7.28 Mcycles/token at 200 MHz; context 63/2048]

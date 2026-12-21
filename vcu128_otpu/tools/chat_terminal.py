@@ -61,4 +61,6 @@ def announce(*args,**kw):
         print(*args,**kw)
 chat.print=announce
 if __name__ == '__main__':
-    chat.main()
+    from chat_utf8 import utf8_erase
+    with utf8_erase(sys.stdin):
+        chat.main()

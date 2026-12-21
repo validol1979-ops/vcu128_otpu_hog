@@ -22,4 +22,6 @@ if __name__ == "__main__":
         from qwen_reuse import ReuseChat
         sys.argv.remove("--reuse-replies")
         chat.Chat = ReuseChat
-    sys.exit(chat.main())
+    from chat_utf8 import utf8_erase
+    with utf8_erase(sys.stdin):
+        sys.exit(chat.main())
