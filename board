@@ -20,7 +20,7 @@ case $cmd in
 esac
 [[ -x $py && -d .local/opentpu/opentpu ]] || { echo 'Run ./board setup first.' >&2; exit 2; }
 case $cmd in
-    test) exec "$py" -m pytest -q -rs -p no:cacheprovider "$tools"/test_{otpu_eth,qwen_reuse}.py ;;
+    test) exec "$py" -m pytest -q -rs -p no:cacheprovider "$tools"/test_{otpu_eth,qwen_reuse,chat_utf8}.py ;;
     info) exec "$py" "$tools/board_info.py" ;;
     temp) exec "$py" "$tools/otpu_temp.py" ;;
     gemm) "$py" "$tools/board_info.py"; exec "$py" -u "$tools/gemm_bench.py" --m 1,4,8,16 --k 2048 --n 2048 --reps 3 ;;
